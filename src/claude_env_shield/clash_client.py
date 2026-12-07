@@ -1,0 +1,520 @@
+"""Read-only & controlled Clash / Mihomo API client (Windows Named Pipe + HTTP).
+
+Never logs or returns the controller bearer secret.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional
+import urllib.parse
+
+import yaml
+
+
+class _PipeWrapper:
+    """Adapt an opened Windows named pipe file object for http.client.HTTPResponse."""
+
+    def __init__(self, file_obj: Any) -> None:
+        self._file = file_obj
+
+    def makefile(self, *args: Any, **kwargs: Any) -> Any:
+        return self._file
+
+
+def default_clash_verge_dir(home: Optional[Path] = None, platform_name: Optional[str] = None) -> Path:
+    """Return the active Clash/Mihomo configuration directory (honoring CES_CLASH_DIR & multi-client discovery)."""
+    env_dir = (os.environ.get("CES_CLASH_DIR") or "").strip()
+    if env_dir and home is None:
+        return Path(env_dir)
+
+    from .discovery import candidate_proxy_client_dirs
+
+    cands = candidate_proxy_client_dirs(home=home, platform_name=platform_name)
+    for _, cdir, yaml_names in cands:
+        if cdir.is_dir() and any((cdir / y).is_file() for y in yaml_names):
+            return cdir
+    return cands[0][1]
+
+
+def load_yaml_file(path: Path, *, allow_empty: bool = False) -> Dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    if data is None and allow_empty:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected YAML mapping in {path.name}")
+    return data
+
+
+class ClashClient:
+    """Minimal Mihomo / Clash controller client supporting Windows Named Pipe, Unix Domain Socket, and localhost HTTP."""
+
+    def __init__(
+        self,
+        *,
+        pipe_path: Optional[str] = None,
+        unix_socket: Optional[str] = None,
+        http_controller: Optional[str] = None,
+        secret: str = "",
+        timeout: float = 10.0,
+    ) -> None:
+        self.pipe_path = (pipe_path or "").strip()
+        self.unix_socket = (unix_socket or "").strip()
+        self.http_controller = (http_controller or "").strip()
+        self._secret = str(secret or "")
+        self.timeout = timeout
+
+    @classmethod
+    def from_runtime_yaml(cls, runtime_yaml: Path) -> "ClashClient":
+        cfg = load_yaml_file(runtime_yaml)
+        pipe = str(cfg.get("external-controller-pipe") or "")
+        unix_sock = str(cfg.get("external-controller-unix") or "")
+        ctrl = str(cfg.get("external-controller") or "")
+        secret = str(cfg.get("secret") or "")
+        if not pipe and not unix_sock and not ctrl:
+            raise ValueError(
+                "Neither external-controller-pipe, external-controller-unix, nor external-controller is set in runtime config."
+            )
+        return cls(pipe_path=pipe, unix_socket=unix_sock, http_controller=ctrl, secret=secret)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if self.pipe_path and sys.platform == "win32":
+            try:
+                return self._request_pipe(method, path, payload)
+            except OSError:
+                if not self.http_controller:
+                    raise
+        if self.unix_socket and sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
+            try:
+                return self._request_unix(method, path, payload)
+            except OSError:
+                if not self.http_controller:
+                    raise
+        if self.http_controller:
+            return self._request_http(method, path, payload)
+        raise RuntimeError("No usable Clash controller transport available on this platform.")
+
+    def _request_unix(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = [
+            f"{method} {path} HTTP/1.1",
+            "Host: localhost",
+            "Connection: close",
+            "Content-Type: application/json",
+            f"Content-Length: {len(body)}",
+        ]
+        if self._secret:
+            headers.append(f"Authorization: Bearer {self._secret}")
+        raw_req = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + body
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.unix_socket)
+            sock.sendall(raw_req)
+            resp = http.client.HTTPResponse(sock)
+            resp.begin()
+            code = resp.status
+            body_bytes = resp.read()
+        finally:
+            sock.close()
+        if code >= 400:
+            raise RuntimeError(f"Clash Unix socket controller returned HTTP {code} for {method} {path}")
+        if not body_bytes.strip():
+            return {}
+        return json.loads(body_bytes.decode("utf-8", errors="replace"))
+
+    def _request_pipe(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        if not self.pipe_path.startswith("\\\\.\\pipe\\"):
+            raise ValueError("Refusing non-local named pipe controller path.")
+        body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = [
+            f"{method} {path} HTTP/1.1",
+            "Host: localhost",
+            "Connection: close",
+            "Content-Type: application/json",
+            f"Content-Length: {len(body)}",
+        ]
+        if self._secret:
+            headers.append(f"Authorization: Bearer {self._secret}")
+        raw_req = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + body
+        with open(self.pipe_path, "r+b", buffering=0) as fh:
+            view = memoryview(raw_req)
+            while view:
+                written = fh.write(view)
+                if not written:
+                    raise RuntimeError("Named pipe controller write failed.")
+                view = view[written:]
+            resp = http.client.HTTPResponse(_PipeWrapper(fh))
+            resp.begin()
+            raw = resp.read()
+            if not (200 <= resp.status < 300):
+                raise RuntimeError(f"Controller returned HTTP {resp.status}")
+        return json.loads(raw) if raw else {}
+
+    def _request_http(
+        self, method: str, path: str, payload: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        endpoint = self.http_controller
+        if "://" not in endpoint:
+            endpoint = "http://" + endpoint
+        parsed = urllib.parse.urlparse(endpoint)
+        host = parsed.hostname or "127.0.0.1"
+        if host in ("0.0.0.0", "::", "*"):
+            host = "127.0.0.1"
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("Refusing non-loopback external-controller host for safety.")
+        port = parsed.port or 9090
+        body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._secret:
+            headers["Authorization"] = f"Bearer {self._secret}"
+        conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if not (200 <= resp.status < 300):
+                raise RuntimeError(f"Controller returned HTTP {resp.status}")
+            return json.loads(raw) if raw else {}
+        finally:
+            conn.close()
+
+    def get_configs(self) -> Dict[str, Any]:
+        return self.request("GET", "/configs")
+
+    def get_proxies(self) -> Dict[str, Any]:
+        return self.request("GET", "/proxies")
+
+    def get_connections(self) -> Dict[str, Any]:
+        return self.request("GET", "/connections")
+
+    def reload_config(self, config_path: Path) -> Dict[str, Any]:
+        return self.request("PUT", "/configs?force=true", {"path": str(config_path)})
+
+    def read_log_burst(
+        self,
+        *,
+        level: str = "warning",
+        duration_seconds: float = 1.5,
+        max_events: int = 64,
+    ) -> List[Dict[str, Any]]:
+        """Capture a short bounded burst of live Mihomo `/logs?level=...` NDJSON events.
+
+        Supports loopback HTTP (bounded socket timeout) and Windows Named Pipe (bounded
+        background reader thread). Never blocks indefinitely or exposes controller secrets.
+        """
+        path = f"/logs?level={urllib.parse.quote(level)}"
+        events: List[Dict[str, Any]] = []
+        deadline = time.monotonic() + max(0.1, duration_seconds)
+
+        if self.http_controller:
+            endpoint = self.http_controller
+            if "://" not in endpoint:
+                endpoint = "http://" + endpoint
+            parsed = urllib.parse.urlparse(endpoint)
+            host = parsed.hostname or "127.0.0.1"
+            if host in ("0.0.0.0", "::", "*"):
+                host = "127.0.0.1"
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                raise ValueError("Refusing non-loopback external-controller host for safety.")
+            port = parsed.port or 9090
+            headers = {"Accept": "application/json"}
+            if self._secret:
+                headers["Authorization"] = f"Bearer {self._secret}"
+            conn = http.client.HTTPConnection(host, port, timeout=max(0.2, duration_seconds))
+            try:
+                conn.request("GET", path, headers=headers)
+                resp = conn.getresponse()
+                if not (200 <= resp.status < 300):
+                    return []
+                while len(events) < max_events and time.monotonic() < deadline:
+                    remaining = max(0.05, deadline - time.monotonic())
+                    if resp.fp and getattr(resp.fp, "raw", None) and getattr(resp.fp.raw, "_sock", None):
+                        resp.fp.raw._sock.settimeout(remaining)
+                    try:
+                        # Use HTTPResponse.readline() so chunked transfer-encoding (used by live Mihomo /logs) is decoded cleanly
+                        raw_line = resp.readline(32768)
+                    except (socket.timeout, TimeoutError, OSError):
+                        break
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            events.append(obj)
+                    except json.JSONDecodeError:
+                        continue
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return events
+
+        if self.pipe_path and sys.platform == "win32":
+            if not self.pipe_path.startswith("\\\\.\\pipe\\"):
+                raise ValueError("Refusing non-local named pipe controller path.")
+            hdrs = [
+                f"GET {path} HTTP/1.1",
+                "Host: localhost",
+                "Connection: close",
+            ]
+            if self._secret:
+                hdrs.append(f"Authorization: Bearer {self._secret}")
+            raw_req = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8")
+            handle_box: List[Any] = []
+
+            def _reader() -> None:
+                try:
+                    fh = open(self.pipe_path, "r+b", buffering=0)
+                    handle_box.append(fh)
+                    fh.write(raw_req)
+                    resp = http.client.HTTPResponse(_PipeWrapper(fh))
+                    resp.begin()
+                    if not (200 <= resp.status < 300):
+                        return
+                    buf = b""
+                    while len(events) < max_events and time.monotonic() < deadline:
+                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf:
+                            line_b, buf = buf.split(b"\n", 1)
+                            line_s = line_b.decode("utf-8", errors="ignore").strip()
+                            if not line_s:
+                                continue
+                            try:
+                                obj = json.loads(line_s)
+                                if isinstance(obj, dict):
+                                    events.append(obj)
+                            except json.JSONDecodeError:
+                                continue
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+            t.join(timeout=max(0.2, duration_seconds))
+            for fh in handle_box:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            return events
+
+        if self.unix_socket and sys.platform != "win32" and hasattr(socket, "AF_UNIX"):
+            hdrs = [
+                f"GET {path} HTTP/1.1",
+                "Host: localhost",
+                "Connection: close",
+            ]
+            if self._secret:
+                hdrs.append(f"Authorization: Bearer {self._secret}")
+            raw_req = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(max(0.2, duration_seconds))
+            try:
+                sock.connect(self.unix_socket)
+                sock.sendall(raw_req)
+                resp = http.client.HTTPResponse(sock)
+                resp.begin()
+                if not (200 <= resp.status < 300):
+                    return []
+                while len(events) < max_events and time.monotonic() < deadline:
+                    sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    try:
+                        raw_line = resp.readline(32768)
+                    except (socket.timeout, TimeoutError, OSError):
+                        break
+                    if not raw_line:
+                        break
+                    line_s = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line_s:
+                        continue
+                    try:
+                        obj = json.loads(line_s)
+                        if isinstance(obj, dict):
+                            events.append(obj)
+                    except json.JSONDecodeError:
+                        continue
+            except Exception:
+                pass
+            finally:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            return events
+
+        return []
+
+
+def inspect_clash_runtime_state(
+    *,
+    runtime_yaml: Path,
+    startup_yaml: Optional[Path] = None,
+    residential_group: str = "Residential-Exit",
+    expected_listener_port: Optional[int] = 7898,
+) -> Dict[str, Any]:
+    """Compare startup YAML, synthesized runtime YAML, and live Mihomo controller state.
+
+    Helps catch the common drift where users edit a template/override file while
+    the running kernel still holds older TUN or proxy-group settings.
+    """
+    result: Dict[str, Any] = {
+        "runtime_yaml_exists": runtime_yaml.is_file(),
+        "startup_yaml_exists": bool(startup_yaml and startup_yaml.is_file()),
+        "drift_findings": [],
+    }
+    if not runtime_yaml.is_file():
+        result["drift_findings"].append("runtime_yaml_missing")
+        return result
+
+    rt_cfg = load_yaml_file(runtime_yaml)
+    rt_tun = rt_cfg.get("tun") or {}
+    rt_dns = rt_cfg.get("dns") or {}
+    rt_sniffer = rt_cfg.get("sniffer") or {}
+    rt_rules = [str(r).strip().upper() for r in (rt_cfg.get("rules") or [])]
+    dns_nameservers = [str(x).strip() for x in (rt_dns.get("nameserver") or []) if str(x).strip()]
+    dns_policy = rt_dns.get("nameserver-policy") or {}
+    has_unpinned_dns = bool(dns_nameservers) and any(
+        not (ns.startswith("https://") or ns.startswith("tls://")) or "#" not in ns
+        for ns in dns_nameservers
+    )
+    has_quic_reject = any("UDP" in r and "443" in r and "REJECT" in r for r in rt_rules)
+    listener_ports: List[int] = []
+    for item in rt_cfg.get("listeners") or []:
+        if isinstance(item, dict) and "port" in item:
+            try:
+                listener_ports.append(int(item["port"]))
+            except (TypeError, ValueError):
+                continue
+    result["runtime_file"] = {
+        "tun_enable": bool(rt_tun.get("enable")),
+        "tun_auto_route": bool(rt_tun.get("auto-route")),
+        "dns_enable": bool(rt_dns.get("enable", False)),
+        "dns_ipv6": bool(rt_dns.get("ipv6", False)),
+        "dns_nameserver_count": len(dns_nameservers),
+        "dns_has_unpinned_or_plaintext": has_unpinned_dns,
+        "dns_has_nameserver_policy": bool(dns_policy),
+        "sniffer_enable": bool(rt_sniffer.get("enable", False)),
+        "has_quic_udp443_reject": has_quic_reject,
+        "listeners_ports": listener_ports,
+    }
+    if not rt_dns and result["runtime_file"]["tun_enable"]:
+        result["drift_findings"].append("dns_section_missing_leak_risk")
+    if rt_dns and rt_dns.get("enable") is False:
+        result["drift_findings"].append("dns_disabled_leak_risk")
+    if rt_dns and rt_dns.get("enable") is True and not dns_nameservers:
+        result["drift_findings"].append("dns_nameserver_empty")
+    if result["runtime_file"]["dns_ipv6"]:
+        result["drift_findings"].append("dns_ipv6_enabled_leak_risk")
+    if has_unpinned_dns:
+        result["drift_findings"].append("dns_plaintext_or_unpinned_nameserver")
+    if bool(dns_policy):
+        result["drift_findings"].append("dns_nameserver_policy_split_risk")
+    if rt_rules and not has_quic_reject:
+        result["drift_findings"].append("quic_udp443_reject_missing")
+    if not result["runtime_file"]["tun_enable"]:
+        result["drift_findings"].append("runtime_tun_disabled")
+    elif not result["runtime_file"]["tun_auto_route"]:
+        result["drift_findings"].append("runtime_tun_auto_route_disabled")
+
+    if startup_yaml and startup_yaml.is_file():
+        st_cfg = load_yaml_file(startup_yaml)
+        st_tun = st_cfg.get("tun") or {}
+        result["startup_file"] = {
+            "tun_enable": bool(st_tun.get("enable")),
+            "tun_auto_route": bool(st_tun.get("auto-route")),
+        }
+        if bool(st_tun.get("auto-route")) != bool(rt_tun.get("auto-route")):
+            result["drift_findings"].append("startup_vs_runtime_auto_route_mismatch")
+
+    if expected_listener_port is not None:
+        listeners = [item for item in (rt_cfg.get("listeners") or []) if isinstance(item, dict)]
+        matched_listener = None
+        for item in listeners:
+            try:
+                if int(item.get("port", -1)) == expected_listener_port:
+                    matched_listener = item
+                    break
+            except (TypeError, ValueError):
+                continue
+        mixed_p = rt_cfg.get("mixed-port") or rt_cfg.get("port")
+        if matched_listener is None and (not isinstance(mixed_p, int) or mixed_p != expected_listener_port):
+            result["drift_findings"].append(f"listener_port_{expected_listener_port}_missing")
+        elif matched_listener is not None:
+            lproxy = str(matched_listener.get("proxy") or "").strip()
+            if lproxy and lproxy != residential_group:
+                result["drift_findings"].append(
+                    f"listener_port_{expected_listener_port}_wrong_proxy_target"
+                )
+
+    # Query live Mihomo controller (read-only)
+    has_controller_cfg = bool(
+        rt_cfg.get("external-controller")
+        or rt_cfg.get("external-controller-pipe")
+        or rt_cfg.get("external-controller-unix")
+    )
+    try:
+        client = ClashClient.from_runtime_yaml(runtime_yaml)
+        live_cfg = client.get_configs()
+        live_tun = live_cfg.get("tun") or {}
+        proxies_resp = client.get_proxies().get("proxies") or {}
+        group_info = proxies_resp.get(residential_group)
+        members = list(group_info.get("all") or []) if isinstance(group_info, dict) else []
+        residential_no_direct = bool(members) and all(
+            str(m).strip().upper() not in ("DIRECT", "COMPATIBLE") for m in members
+        )
+        live_mode = str(live_cfg.get("mode") or "").lower()
+        result["live_core"] = {
+            "reachable": True,
+            "tun_enable": bool(live_tun.get("enable")),
+            "tun_auto_route": bool(live_tun.get("auto-route")),
+            "mode": live_cfg.get("mode"),
+            "residential_group_found": isinstance(group_info, dict),
+            "residential_member_count": len(members),
+            "residential_no_direct": residential_no_direct,
+        }
+        if not live_tun.get("enable"):
+            result["drift_findings"].append("live_tun_disabled")
+        if live_mode and live_mode != "rule":
+            result["drift_findings"].append("live_mode_not_rule")
+        if bool(live_tun.get("auto-route")) != bool(rt_tun.get("auto-route")):
+            result["drift_findings"].append("live_vs_runtime_auto_route_mismatch")
+        if not isinstance(group_info, dict):
+            result["drift_findings"].append("residential_group_missing")
+        elif not residential_no_direct:
+            result["drift_findings"].append("residential_group_allows_direct_fallback")
+    except Exception as exc:
+        result["live_core"] = {
+            "reachable": False,
+            "error_type": type(exc).__name__,
+        }
+        if has_controller_cfg:
+            result["drift_findings"].append("live_core_unreachable")
+
+    return result

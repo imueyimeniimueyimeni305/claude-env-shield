@@ -1,0 +1,60 @@
+# claude-env-shield — Generic Clash / Mihomo Base Configuration Template
+#
+# Replace all YOUR_* / RFC 5737 documentation placeholders (203.0.113.x, 198.51.100.x)
+# with your own upstream relay and static residential exit before importing into
+# Clash Verge Rev (Mihomo kernel).
+#
+# Recommended pairing: import this YAML + load templates/clash/clash-override.example.js.
+
+mixed-port: 7897
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: warning
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+
+# Keep controller bound strictly to loopback or a local named pipe.
+external-controller: 127.0.0.1:9090
+
+tun:
+  enable: true
+  stack: system
+  # Fail-closed desktop default: auto-route=true routes system traffic through TUN.
+  # For remote-administered hosts (RDP/SSH over public IP), add your exact /32 client IP
+  # to route-exclude-address below (or pass --management-ip to `ces guard-plan`) first!
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  # Only exclude loopback (plus exact /32 management IPs when remotely administered).
+  # Do NOT exclude all RFC1918 subnets here if your OS firewall blocks LAN 53/853,
+  # otherwise DHCP router DNS queries (e.g. 192.168.1.1:53) bypass TUN dns-hijack!
+  route-exclude-address:
+    - 127.0.0.0/8
+
+dns:
+  enable: true
+  ipv6: false
+  listen: 0.0.0.0:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  default-nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+
+# Example fixed IPv4 upstream relay node (replace with your own relay or subscription)
+proxies:
+  - name: "Upstream-Relay-01"
+    type: socks5
+    server: 203.0.113.10
+    port: 1080
+    username: "YOUR_RELAY_USERNAME"
+    password: "YOUR_RELAY_PASSWORD"
+    udp: true

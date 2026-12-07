@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "user_config_example": {
+    "proxy_mode": "auto",
+    "clash_dir": null,
+    "runtime_yaml": null,
+    "proxy_url": "auto",
+    "listener_port": "auto",
+    "residential_group": "auto",
+    "upstream_group": "auto",
+    "tun_interface": "auto",
+    "expected_lang": "auto",
+    "expected_tz": "auto",
+    "firewall_mode": "auto"
+  },
+  "app_direct_policy_example": {
+    "schema_version": 1,
+    "trusted_binaries": [
+      {
+        "name": "ExampleApp.exe",
+        "full_path": "<APP_INSTALL_DIR>\\ExampleApp\\ExampleApp.exe",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    ],
+    "endpoints": [],
+    "preserved_addresses": [],
+    "limits": {
+      "max_addresses": 512,
+      "max_tuples": 2048,
+      "max_per_batch": 16,
+      "max_per_hour": 128
+    }
+  }
+}

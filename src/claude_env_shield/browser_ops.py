@@ -1,0 +1,1117 @@
+"""Isolated native browser profile launcher and targeted Claude/Anthropic site-data cleaner.
+
+Launches native signed Chrome/Edge with isolated --user-data-dir profiles and
+performs surgical site-storage removal (cleaning only claude.ai / anthropic.com /
+claude.com and optional antifraud artifacts without wiping unrelated websites).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
+
+from .backup import BackupTransaction, atomic_write_text
+from .cleanup import platform_paths
+
+DEFAULT_TARGET_DOMAINS: Sequence[str] = (
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+    "claudeusercontent.com",
+)
+
+ANTIFRAUD_TARGET_DOMAINS: Sequence[str] = (
+    "stripe.com",
+    "stripe.network",
+    "link.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "funcaptcha.com",
+    "arkoselabs.com",
+    "statsigapi.net",
+    "sentry.io",
+    "intercom.io",
+    "intercomcdn.com",
+    "segment.io",
+    "accounts.google.com",
+    "appleid.apple.com",
+)
+
+
+def resolve_target_domains(
+    domains: Sequence[str] = DEFAULT_TARGET_DOMAINS,
+    *,
+    include_antifraud: bool = False,
+) -> Tuple[str, ...]:
+    if not include_antifraud:
+        return tuple(domains)
+    merged: List[str] = list(domains)
+    for d in ANTIFRAUD_TARGET_DOMAINS:
+        if d not in merged:
+            merged.append(d)
+    return tuple(merged)
+
+
+def default_browser_profiles_dir(home: Optional[Path] = None) -> Path:
+    return (home or Path.home()) / ".ces-browser-profiles"
+
+
+def find_browser_executable(browser: str = "chrome", platform_name: Optional[str] = None) -> Optional[Path]:
+    """Locate native Chrome or Edge executable across Windows, macOS, and Linux."""
+    plat = platform_name or sys.platform
+    name = browser.lower().strip()
+    candidates: List[Path] = []
+
+    if plat == "win32":
+        pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        pfx86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        local = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        if name == "chrome":
+            candidates = [
+                pf / "Google" / "Chrome" / "Application" / "chrome.exe",
+                pfx86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+                local / "Google" / "Chrome" / "Application" / "chrome.exe",
+            ]
+        elif name == "edge":
+            candidates = [
+                pfx86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ]
+    elif plat == "darwin":
+        if name == "chrome":
+            candidates = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+        elif name == "edge":
+            candidates = [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")]
+    else:
+        for cmd in (["google-chrome", "chromium", "chromium-browser"] if name == "chrome" else ["microsoft-edge"]):
+            found = shutil.which(cmd)
+            if found:
+                candidates.append(Path(found))
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def prepare_isolated_profile(
+    slot: str,
+    *,
+    lang: str = "en-US",
+    profiles_root: Optional[Path] = None,
+) -> Path:
+    """Create and pre-seed an isolated Chromium user-data-dir with aligned language prefs."""
+    clean = slot.strip()
+    if not clean or any(ch in clean for ch in "/\\:*?\"<>| ") or clean in (".", ".."):
+        raise ValueError(f"Invalid browser slot name: {slot!r}")
+
+    root = profiles_root or default_browser_profiles_dir()
+    profile_root = root / clean
+    default_dir = profile_root / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+
+    base_lang = lang.split("-")[0]
+    lang_list = f"{lang},{base_lang}" if base_lang and base_lang != lang else lang
+
+    pref_file = default_dir / "Preferences"
+    if not pref_file.is_file():
+        seed = {
+            "intl": {
+                "selected_languages": lang_list,
+                "accept_languages": lang_list,
+            },
+            "spellcheck": {"dictionaries": [lang], "dictionary": ""},
+            "signin": {"allowed": False},
+            "browser": {"signin": {"allowed_on_next_startup": False}},
+            "credentials_enable_service": False,
+            "autofill": {"profile_enabled": False, "credit_card_enabled": False},
+        }
+        atomic_write_text(pref_file, json.dumps(seed, indent=2) + "\n")
+    else:
+        # Enforce language & anti-leak prefs even on pre-existing slots without wiping bookmarks/extensions
+        try:
+            existing = json.loads(pref_file.read_text(encoding="utf-8-sig"))
+            if isinstance(existing, dict):
+                changed = False
+                intl = existing.setdefault("intl", {})
+                if isinstance(intl, dict) and (
+                    intl.get("accept_languages") != lang_list
+                    or intl.get("selected_languages") != lang_list
+                ):
+                    intl["accept_languages"] = lang_list
+                    intl["selected_languages"] = lang_list
+                    changed = True
+                if existing.get("credentials_enable_service") is not False:
+                    existing["credentials_enable_service"] = False
+                    changed = True
+                if changed:
+                    atomic_write_text(pref_file, json.dumps(existing, indent=2) + "\n")
+        except Exception:
+            pass
+
+    # Always merge Local State so app_locale & dns_over_https.mode="off" stay enforced on every launch!
+    local_state = profile_root / "Local State"
+    ls_data: Dict[str, Any] = {}
+    if local_state.is_file():
+        try:
+            parsed_ls = json.loads(local_state.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed_ls, dict):
+                ls_data = parsed_ls
+        except Exception:
+            ls_data = {}
+    ls_intl = ls_data.setdefault("intl", {})
+    if isinstance(ls_intl, dict):
+        ls_intl["app_locale"] = lang
+    ls_data["dns_over_https"] = {"mode": "off", "templates": ""}
+    ls_data["async_dns"] = {"enabled": False}
+    atomic_write_text(local_state, json.dumps(ls_data, indent=2) + "\n")
+
+    return profile_root
+
+
+def _is_profile_dir_in_use(profile_dir: Path) -> bool:
+    """Detect whether an existing Chromium process is already using profile_dir (safely cleaning stale same-host locks)."""
+    if sys.platform != "win32":
+        lock_file = profile_dir / "SingletonLock"
+        if lock_file.is_symlink():
+            try:
+                target = os.readlink(lock_file)
+                if "-" in target:
+                    lock_host, pid_s = target.rsplit("-", 1)
+                    if pid_s.isdigit():
+                        same_host = lock_host == socket.gethostname()
+                        if same_host:
+                            try:
+                                os.kill(int(pid_s), 0)
+                                return True
+                            except ProcessLookupError:
+                                # Stale SingletonLock left by dead process on THIS host -> clean up safely!
+                                for stale in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+                                    sp = profile_dir / stale
+                                    if sp.exists() or sp.is_symlink():
+                                        try:
+                                            sp.unlink()
+                                        except OSError:
+                                            pass
+                                return False
+                            except PermissionError:
+                                return True
+                        return True
+            except OSError:
+                pass
+        for lock_name in ("SingletonLock", "SingletonSocket"):
+            if (profile_dir / lock_name).exists() or (profile_dir / lock_name).is_symlink():
+                return True
+        return False
+    try:
+        needle = str(profile_dir.resolve()).lower()
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" "
+                "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        for line in proc.stdout.splitlines():
+            if needle in line.lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def build_isolated_launch_command(
+    *,
+    executable: Path,
+    profile_dir: Path,
+    proxy_url: Optional[str] = "http://127.0.0.1:7898",
+    lang: str = "en-US",
+    url: Optional[str] = "https://claude.ai",
+    disable_quic: bool = True,
+    disable_doh: bool = True,
+    force_webrtc_proxy_policy: bool = False,
+    host_resolver_rules: Optional[str] = None,
+    platform_name: Optional[str] = None,
+) -> List[str]:
+    """Construct hardened Chromium launch arguments for an isolated profile (v1.0.0).
+
+    Uses real Chromium switch `--disable-features=DnsOverHttps` (paired with Local State
+    `dns_over_https.mode="off"`), explicit `--accept-lang`, macOS `-AppleLanguages`, and
+    optional `--host-resolver-rules` to eliminate local DNS leaks.
+    """
+    plat = platform_name or sys.platform
+    base_lang = lang.split("-")[0]
+    lang_list = f"{lang},{base_lang}" if base_lang and base_lang != lang else lang
+    args = [
+        str(executable),
+        f"--user-data-dir={profile_dir}",
+        f"--lang={lang}",
+        f"--accept-lang={lang_list}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if plat == "darwin":
+        args.extend(["-AppleLanguages", f'("{lang}")'])
+    if proxy_url:
+        args.append(f"--proxy-server={proxy_url}")
+    if disable_quic:
+        args.append("--disable-quic")
+    if disable_doh:
+        args.append("--disable-features=DnsOverHttps")
+    if force_webrtc_proxy_policy:
+        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    if host_resolver_rules:
+        args.append(f"--host-resolver-rules={host_resolver_rules}")
+    if url:
+        args.append(url)
+    return args
+
+
+def _normalize_proxy_url_for_chromium(proxy_url: Optional[str]) -> Optional[str]:
+    """Normalize proxy URL for Chromium `--proxy-server` (maps socks5h->socks5, blocks embedded credentials)."""
+    if not proxy_url:
+        return None
+    cleaned = proxy_url.strip()
+    if not cleaned or cleaned.lower().startswith("direct"):
+        return None
+    parse_src = cleaned if "://" in cleaned else f"http://{cleaned}"
+    parsed = urllib.parse.urlparse(parse_src)
+    if parsed.username or parsed.password:
+        raise ValueError(
+            "Chromium --proxy-server does not support embedded user:pass@ credentials (and leaks them in process argv). "
+            "Route through a local auth-free forwarder (e.g. Clash/Mihomo listener on 127.0.0.1:7898)."
+        )
+    if cleaned.lower().startswith("socks5h://"):
+        return "socks5://" + cleaned[len("socks5h://") :]
+    return cleaned
+
+
+def _build_default_host_resolver_rules(proxy_url: Optional[str]) -> Optional[str]:
+    """Build Chromium --host-resolver-rules excluding loopback + the configured proxy host itself."""
+    if not proxy_url or proxy_url.lower().startswith("direct"):
+        return None
+    excludes = ["127.0.0.1", "localhost"]
+    try:
+        parse_src = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+        phost = urllib.parse.urlparse(parse_src).hostname
+        if phost and phost not in excludes:
+            excludes.append(phost)
+    except Exception:
+        pass
+    return "MAP * ~NOTFOUND , EXCLUDE " + ",".join(excludes)
+
+
+def launch_isolated_browser(
+    slot: str,
+    *,
+    browser: str = "chrome",
+    proxy_url: Optional[str] = "http://127.0.0.1:7898",
+    lang: Optional[str] = None,
+    tz: Optional[str] = None,
+    url: Optional[str] = "https://claude.ai",
+    profiles_root: Optional[Path] = None,
+    home: Optional[Path] = None,
+    allow_banned_slot: bool = False,
+    allow_tz_mismatch: bool = False,
+    verify_egress: bool = True,
+    force_webrtc_proxy_policy: bool = False,
+    host_resolver_rules: Optional[str] = None,
+    dry_run: bool = False,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Verify ban-ledger (slot + live egress IP + active-slot collision), OS TZ & lock, then launch native browser."""
+    from .align import recommended_lang_for_country
+    from .ban_ledger import check_ban_ledger_collisions
+
+    plat = platform_name or sys.platform
+    h_eff = home or Path.home()
+    clean_slot = slot.strip()
+    if not clean_slot or any(ch in clean_slot for ch in "/\\:*?\"<>| ") or clean_slot in (".", ".."):
+        raise ValueError(f"Invalid browser slot name: {slot!r}")
+
+    eff_lang = (lang or "").strip() or None
+    eff_tz = (tz or "").strip() or None
+    egress_hash: Optional[str] = None
+    egress_s24: Optional[str] = None
+    warnings: List[str] = []
+
+    if not allow_banned_slot:
+        chk = check_ban_ledger_collisions(browser_slot=clean_slot, home=h_eff)
+        if not chk["ok"]:
+            kinds = ", ".join(c["kind"] for c in chk["collisions"])
+            raise RuntimeError(
+                f"Refusing to launch browser slot '{clean_slot}' because ban-ledger.json reported collision(s): {kinds}. "
+                "Delete any banned slot (`ces browser delete-slot`) and use a brand-new slot & clean IP."
+            )
+
+    chromium_proxy_url = _normalize_proxy_url_for_chromium(proxy_url)
+
+    # Live pre-launch egress verification & region-aligned lang/tz auto-derivation (skipped in dry-run)
+    if not dry_run and verify_egress:
+        from .probes import probe_egress_metadata, probe_http_proxy_egress
+
+        probe_target = proxy_url if proxy_url else "direct"
+        _, hp = probe_http_proxy_egress(probe_target, timeout=6.0)
+        if hp.get("ok"):
+            egress_hash = hp.get("egress_hash")
+            egress_s24 = hp.get("egress_subnet24_hash")
+            if not allow_banned_slot:
+                live_chk = check_ban_ledger_collisions(
+                    egress_hash=egress_hash,
+                    egress_subnet24_hash=egress_s24,
+                    browser_slot=clean_slot,
+                    home=h_eff,
+                )
+                if not live_chk["ok"]:
+                    kinds = ", ".join(c["kind"] for c in live_chk["collisions"])
+                    raise RuntimeError(
+                        f"Refusing to launch browser slot '{clean_slot}': live exit IP failed ban-ledger check ({kinds}). "
+                        "Rotate to a brand-new static residential IP before launching."
+                    )
+                for w in live_chk.get("warnings") or []:
+                    warnings.append(w["detail"])
+        else:
+            raise RuntimeError(
+                f"Refusing to launch browser slot '{clean_slot}': pre-launch egress probe failed ({hp.get('status')}). "
+                "Verify proxy/VPN connectivity first, or pass --skip-egress-check to override."
+            )
+
+        if not eff_lang or not eff_tz:
+            meta = probe_egress_metadata(probe_target, timeout=6.0)
+            if meta.get("ok"):
+                if not eff_lang and meta.get("country_code"):
+                    eff_lang = recommended_lang_for_country(meta.get("country_code"))
+                if not eff_tz and meta.get("iana_timezone"):
+                    eff_tz = str(meta["iana_timezone"])
+
+    eff_lang = eff_lang or "en-US"
+
+    exe = find_browser_executable(browser, platform_name=plat)
+    if exe is None:
+        raise FileNotFoundError(f"Browser executable not found for '{browser}'.")
+
+    # Check concurrent profile lock BEFORE mutating Preferences / Local State!
+    target_pdir = (profiles_root or default_browser_profiles_dir(home)) / clean_slot
+    if not dry_run and target_pdir.exists() and _is_profile_dir_in_use(target_pdir):
+        raise RuntimeError(
+            f"Browser slot '{clean_slot}' is already running ({target_pdir}). Close that isolated browser window first "
+            "so Chromium does not silently ignore --proxy-server and security flags."
+        )
+
+    # Check OS timezone coherence BEFORE launching on Windows/macOS (where Chromium ignores TZ env)
+    if eff_tz and plat in ("win32", "darwin"):
+        warnings.append(
+            f"Native Chrome/Edge on {plat} ignores the TZ environment variable; "
+            f"align OS timezone via `ces align --tz {eff_tz} --apply` (or use a locale-aligned Linux/VM)."
+        )
+        if not dry_run and not allow_tz_mismatch:
+            from .env_check import _tz_matches, inspect_os_locale_and_timezone
+
+            os_tz_info = inspect_os_locale_and_timezone(platform_name=plat)
+            win_tz = str((os_tz_info.get("windows") or {}).get("timezone") or "")
+            mac_tz = str(os_tz_info.get("macos_timezone") or os_tz_info.get("unix_iana_timezone") or "")
+            cur_os_tz = win_tz or mac_tz
+            if cur_os_tz and not _tz_matches(cur_os_tz, eff_tz):
+                raise RuntimeError(
+                    f"Refusing to launch browser on {plat}: OS timezone ({cur_os_tz}) does not match target '{eff_tz}', "
+                    f"and native Chrome ignores TZ env! Align OS timezone first (`ces align --tz {eff_tz} --apply`) "
+                    "or pass --allow-tz-mismatch to override."
+                )
+
+    pdir = prepare_isolated_profile(clean_slot, lang=eff_lang, profiles_root=profiles_root or default_browser_profiles_dir(home))
+    eff_resolver_rules = host_resolver_rules if host_resolver_rules is not None else _build_default_host_resolver_rules(chromium_proxy_url)
+    cmd = build_isolated_launch_command(
+        executable=exe,
+        profile_dir=pdir,
+        proxy_url=chromium_proxy_url,
+        lang=eff_lang,
+        url=url,
+        force_webrtc_proxy_policy=force_webrtc_proxy_policy,
+        host_resolver_rules=eff_resolver_rules,
+        platform_name=plat,
+    )
+    launch_env = dict(os.environ)
+    if eff_tz:
+        launch_env["TZ"] = eff_tz
+    if eff_lang:
+        norm_lang = eff_lang.replace("-", "_")
+        if "_" not in norm_lang and norm_lang.lower() == "en":
+            norm_lang = "en_US"
+        launch_env["LANG"] = f"{norm_lang}.UTF-8"
+        if plat.startswith("linux"):
+            launch_env["LC_ALL"] = f"{norm_lang}.UTF-8"
+            launch_env["LANGUAGE"] = norm_lang
+    if dry_run:
+        return {
+            "launched": False,
+            "dry_run": True,
+            "profile_dir": str(pdir),
+            "lang": eff_lang,
+            "tz": eff_tz,
+            "tz_env_effective": plat.startswith("linux"),
+            "warnings": warnings,
+            "command": cmd,
+        }
+    proc = subprocess.Popen(
+        cmd,
+        env=launch_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {
+        "launched": True,
+        "pid": proc.pid,
+        "browser": browser,
+        "profile_dir": str(pdir),
+        "lang": eff_lang,
+        "tz": eff_tz,
+        "egress_hash": egress_hash,
+        "tz_env_effective": plat.startswith("linux"),
+        "warnings": warnings,
+        "command": cmd,
+    }
+
+
+def delete_browser_slot(
+    slot: str,
+    *,
+    backup_root: Path,
+    profiles_root: Optional[Path] = None,
+    home: Optional[Path] = None,
+    use_os_trash: bool = True,
+) -> Dict[str, Any]:
+    """Safely recycle an entire isolated browser slot directory (~/.ces-browser-profiles/<slot>)."""
+    clean = slot.strip()
+    if not clean or any(ch in clean for ch in "/\\:*?\"<>| ") or clean in (".", ".."):
+        raise ValueError(f"Invalid browser slot name: {slot!r}")
+    root = profiles_root or default_browser_profiles_dir(home)
+    target = root / clean
+    if not target.is_dir():
+        raise FileNotFoundError(f"Isolated browser slot not found: {clean}")
+    tx = BackupTransaction(backup_root, label=f"ces-browser-slot-del-{clean}")
+    entry = tx.quarantine_move(target, scope="browser", use_os_trash=use_os_trash)
+    # Remove any active egress binding for the deleted slot so reusing a clean IP with a new slot never deadlocks
+    try:
+        from .ban_ledger import load_ban_ledger, save_ban_ledger
+
+        h_eff = home or Path.home()
+        ledger = load_ban_ledger(home=h_eff)
+        bindings = ledger.get("active_slot_egress_bindings")
+        if isinstance(bindings, dict) and clean in bindings:
+            bindings.pop(clean, None)
+            save_ban_ledger(ledger, home=h_eff)
+    except Exception:
+        pass
+    return {"deleted_slot": clean, "operation": entry["operation"], "backup_dir": str(tx.run_dir)}
+
+
+def _matches_domain(name: str, domains: Sequence[str]) -> bool:
+    low = name.lower()
+    return any(d.lower() in low for d in domains)
+
+
+def all_chromium_user_data_roots(
+    home: Optional[Path] = None, platform_name: Optional[str] = None
+) -> List[Tuple[str, Path]]:
+    """Return (browser_name, user_data_root) across Chrome, Edge, Brave, Vivaldi, Opera, Arc & CES isolated slots."""
+    explicit_home = home is not None
+    h = home or Path.home()
+    plat = platform_name or sys.platform
+    roots: List[Tuple[str, Path]] = []
+
+    if plat == "win32":
+        local = (
+            h / "AppData" / "Local"
+            if explicit_home
+            else Path(os.environ.get("LOCALAPPDATA", str(h / "AppData" / "Local")))
+        )
+        roam = (
+            h / "AppData" / "Roaming"
+            if explicit_home
+            else Path(os.environ.get("APPDATA", str(h / "AppData" / "Roaming")))
+        )
+        arc_pkgs = (
+            sorted((local / "Packages").glob("TheBrowserCompany.Arc_*"))
+            if (local / "Packages").is_dir()
+            else []
+        )
+        roots.extend(
+            [
+                ("chrome", local / "Google" / "Chrome" / "User Data"),
+                ("chrome-beta", local / "Google" / "Chrome Beta" / "User Data"),
+                ("chrome-canary", local / "Google" / "Chrome SxS" / "User Data"),
+                ("chromium", local / "Chromium" / "User Data"),
+                ("edge", local / "Microsoft" / "Edge" / "User Data"),
+                ("edge-beta", local / "Microsoft" / "Edge Beta" / "User Data"),
+                ("edge-canary", local / "Microsoft" / "Edge SxS" / "User Data"),
+                ("brave", local / "BraveSoftware" / "Brave-Browser" / "User Data"),
+                ("vivaldi", local / "Vivaldi" / "User Data"),
+                ("opera", roam / "Opera Software" / "Opera Stable"),
+                ("opera-gx", roam / "Opera Software" / "Opera GX Stable"),
+                *[("arc", p / "LocalCache" / "Local" / "Arc" / "User Data") for p in arc_pkgs],
+            ]
+        )
+    elif plat == "darwin":
+        app_sup = h / "Library" / "Application Support"
+        roots.extend(
+            [
+                ("chrome", app_sup / "Google" / "Chrome"),
+                ("chrome-beta", app_sup / "Google" / "Chrome Beta"),
+                ("chrome-canary", app_sup / "Google" / "Chrome Canary"),
+                ("edge", app_sup / "Microsoft Edge"),
+                ("edge-beta", app_sup / "Microsoft Edge Beta"),
+                ("brave", app_sup / "BraveSoftware" / "Brave-Browser"),
+                ("arc", app_sup / "Arc" / "User Data"),
+                ("vivaldi", app_sup / "Vivaldi"),
+                ("opera", app_sup / "com.operasoftware.Opera"),
+            ]
+        )
+    else:
+        xdg = h / ".config" if explicit_home else Path(os.environ.get("XDG_CONFIG_HOME", str(h / ".config")))
+        roots.extend(
+            [
+                ("chrome", xdg / "google-chrome"),
+                ("chromium", xdg / "chromium"),
+                ("chromium-snap", h / "snap" / "chromium" / "common" / "chromium"),
+                ("chrome-flatpak", h / ".var" / "app" / "com.google.Chrome" / "config" / "google-chrome"),
+                ("brave-flatpak", h / ".var" / "app" / "com.brave.Browser" / "config" / "BraveSoftware" / "Brave-Browser"),
+                ("edge", xdg / "microsoft-edge"),
+                ("brave", xdg / "BraveSoftware" / "Brave-Browser"),
+                ("vivaldi", xdg / "vivaldi"),
+                ("opera", xdg / "opera"),
+            ]
+        )
+
+    # Also include CES's own isolated browser slots (~/.ces-browser-profiles/<slot>)
+    iso_root = default_browser_profiles_dir(h)
+    if iso_root.is_dir():
+        for slot_dir in sorted(iso_root.iterdir()):
+            if slot_dir.is_dir():
+                roots.append((f"ces-slot:{slot_dir.name}", slot_dir))
+
+    return roots
+
+
+def _iter_chromium_profiles(root: Path) -> List[Path]:
+    if not root.is_dir():
+        return []
+    out: List[Path] = []
+    for prof in sorted(root.iterdir()):
+        if prof.is_dir() and (
+            prof.name in ("Default", "Guest Profile") or prof.name.startswith("Profile ")
+        ):
+            out.append(prof)
+    # Opera Stable / Opera GX store Cookies, History, Preferences directly under the user-data root
+    if not out and any(
+        (root / marker).exists()
+        for marker in ("Preferences", "History", "Cookies", Path("Network") / "Cookies", "Local Storage")
+    ):
+        out.append(root)
+    return out
+
+
+def _find_matching_webstorage_buckets(prof: Path, domains: Sequence[str]) -> Tuple[List[Tuple[Path, str]], bool]:
+    """Query Chromium 115+ WebStorage/QuotaManager SQLite (host + storage_key) for target domain buckets.
+
+    Returns ([(matched_bucket_dir, matched_host_or_key), ...], locked_flag).
+    """
+    ws_dir = prof / "WebStorage"
+    qm = ws_dir / "QuotaManager"
+    if not qm.is_file():
+        return [], False
+    matched: List[Tuple[Path, str]] = []
+    locked = False
+    with tempfile.TemporaryDirectory(prefix="ces-qm-") as td:
+        tmp = Path(td)
+        try:
+            snap = tmp / "QuotaManager"
+            shutil.copy2(qm, snap)
+            for sfx in ("-wal", "-shm", "-journal"):
+                sc = qm.with_name(qm.name + sfx)
+                if sc.is_file():
+                    shutil.copy2(sc, tmp / sc.name)
+            conn = sqlite3.connect(str(snap))
+            try:
+                cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(buckets)").fetchall()}
+                if "storage_key" in cols:
+                    rows = conn.execute("SELECT id, host, storage_key FROM buckets").fetchall()
+                    for bid, host, skey in rows:
+                        host_s = str(host or "")
+                        skey_s = str(skey or "")
+                        if (host_s and _matches_domain(host_s, domains)) or (
+                            skey_s and _matches_domain(skey_s, domains)
+                        ):
+                            bpath = ws_dir / str(bid)
+                            if bpath.is_dir():
+                                matched.append((bpath, host_s or skey_s))
+                elif "host" in cols:
+                    rows = conn.execute("SELECT id, host FROM buckets").fetchall()
+                    for bid, host in rows:
+                        host_s = str(host or "")
+                        if host_s and _matches_domain(host_s, domains):
+                            bpath = ws_dir / str(bid)
+                            if bpath.is_dir():
+                                matched.append((bpath, host_s))
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            locked = True
+    return matched, locked
+
+
+def audit_claude_browser_site_data(
+    *,
+    domains: Sequence[str] = DEFAULT_TARGET_DOMAINS,
+    include_antifraud_domains: bool = False,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scan Chromium (Chrome/Edge/Brave/Vivaldi/Opera/Arc/CES slots) & Firefox for site-scoped storage & WebStorage buckets."""
+    target_domains = resolve_target_domains(domains, include_antifraud=include_antifraud_domains)
+    paths = platform_paths(home=home, platform_name=platform_name)
+    hits: List[Dict[str, Any]] = []
+    locked_quotamanager_count = 0
+
+    for bname, root in all_chromium_user_data_roots(home=home, platform_name=platform_name):
+        for prof in _iter_chromium_profiles(root):
+            for rel_dir in ("IndexedDB", "databases", "File System"):
+                base = prof / rel_dir
+                if not base.is_dir():
+                    continue
+                for child in sorted(base.iterdir()):
+                    if _matches_domain(child.name, target_domains):
+                        hits.append(
+                            {
+                                "browser": bname,
+                                "profile": prof.name,
+                                "kind": rel_dir,
+                                "path": str(child),
+                            }
+                        )
+            buckets, qm_locked = _find_matching_webstorage_buckets(prof, target_domains)
+            if qm_locked:
+                locked_quotamanager_count += 1
+            for bpath, matched_host in buckets:
+                hits.append(
+                    {
+                        "browser": bname,
+                        "profile": prof.name,
+                        "kind": "WebStorage/bucket",
+                        "matched_host": matched_host,
+                        "path": str(bpath),
+                    }
+                )
+
+    # Firefox storage/default/https+++claude.ai (plus deduplicated Snap/Flatpak Firefox on Linux)
+    ff_roots = list(paths["firefox_roots"])
+    if (platform_name or sys.platform).startswith("linux"):
+        h_eff = home or Path.home()
+        for extra_ff in (
+            h_eff / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+            h_eff / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        ):
+            if extra_ff not in ff_roots:
+                ff_roots.append(extra_ff)
+    for root in ff_roots:
+        if not root.is_dir():
+            continue
+        for prof in sorted(root.iterdir()):
+            storage_default = prof / "storage" / "default"
+            if not storage_default.is_dir():
+                continue
+            for child in sorted(storage_default.iterdir()):
+                if _matches_domain(child.name, target_domains):
+                    hits.append(
+                        {
+                            "browser": "firefox",
+                            "profile": prof.name,
+                            "kind": "storage/default",
+                            "path": str(child),
+                        }
+                    )
+
+    # macOS Safari WebsiteData (plaintext & modern Safari 17/18 hashed origin files) + LocalStorage with TCC guard!
+    tcc_denied_paths: List[str] = []
+    if (platform_name or sys.platform) == "darwin":
+        h_eff = home or Path.home()
+        safari_wd = h_eff / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "WebKit" / "WebsiteData"
+        try:
+            if safari_wd.is_dir():
+                seen_saf = set()
+                for child in sorted(safari_wd.rglob("*")):
+                    if child.is_dir() and _matches_domain(child.name, target_domains):
+                        key = str(child)
+                        if key not in seen_saf:
+                            seen_saf.add(key)
+                            hits.append(
+                                {
+                                    "browser": "safari",
+                                    "profile": "Default",
+                                    "kind": "WebKit/WebsiteData",
+                                    "path": key,
+                                }
+                            )
+                    elif child.is_file() and child.name == "origin":
+                        try:
+                            raw_orig = child.read_bytes()[:4096].decode("utf-8", errors="ignore")
+                            if _matches_domain(raw_orig, target_domains):
+                                parent_key = str(child.parent)
+                                if parent_key not in seen_saf:
+                                    seen_saf.add(parent_key)
+                                    hits.append(
+                                        {
+                                            "browser": "safari",
+                                            "profile": "Default",
+                                            "kind": "WebKit/WebsiteData/hashed-origin",
+                                            "path": parent_key,
+                                        }
+                                    )
+                        except OSError:
+                            pass
+        except PermissionError:
+            tcc_denied_paths.append(str(safari_wd))
+
+        for safari_ls in (
+            h_eff / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "Safari" / "LocalStorage",
+            h_eff / "Library" / "Safari" / "LocalStorage",
+        ):
+            try:
+                if safari_ls.is_dir():
+                    for child in sorted(safari_ls.iterdir()):
+                        if _matches_domain(child.name, target_domains):
+                            hits.append(
+                                {
+                                    "browser": "safari",
+                                    "profile": "Default",
+                                    "kind": "Safari/LocalStorage",
+                                    "path": str(child),
+                                }
+                            )
+            except PermissionError:
+                tcc_denied_paths.append(str(safari_ls))
+
+    return {
+        "domains": list(target_domains),
+        "hit_count": len(hits),
+        "locked_quotamanager_count": locked_quotamanager_count,
+        "tcc_denied_paths": tcc_denied_paths,
+        "hits": hits,
+        "note": (
+            "Covers IndexedDB, databases, File System, Chromium 115+ WebStorage QuotaManager buckets (host+storage_key), "
+            "and Firefox storage/default across Chrome, Edge, Brave, Vivaldi, Opera, Arc, Firefox & CES slots. "
+            "For Chromium/Firefox shared caches (Local Storage, Service Worker, Trust Tokens, HSTS, Sessions, Extension storage), "
+            "use an isolated profile slot (`ces browser launch` / `delete-slot`) or pass --purge-deep-browser-caches."
+        ),
+    }
+
+
+def clean_claude_browser_site_data(
+    *,
+    backup_root: Path,
+    domains: Sequence[str] = DEFAULT_TARGET_DOMAINS,
+    include_antifraud_domains: bool = False,
+    purge_deep_shared_caches: bool = False,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    use_os_trash: bool = True,
+    allow_running_browsers: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Backup and recycle Claude/Anthropic (and optional antifraud) browser storage folders."""
+    from .browser_sqlite import detect_running_browsers
+
+    audit = audit_claude_browser_site_data(
+        domains=domains,
+        include_antifraud_domains=include_antifraud_domains,
+        home=home,
+        platform_name=platform_name,
+    )
+    effective_allow = (home is not None) if allow_running_browsers is None else allow_running_browsers
+    if not effective_allow and (
+        audit["hits"] or purge_deep_shared_caches or audit.get("locked_quotamanager_count", 0) > 0
+    ):
+        running = detect_running_browsers()
+        active = [b for b, procs in sorted(running.items()) if procs]
+        if active:
+            raise RuntimeError(
+                "Refusing to clean browser storage/deep caches while browser(s) are running: "
+                + ", ".join(active)
+                + ". Close all browsers completely (including background tray processes) and retry."
+            )
+        if audit.get("locked_quotamanager_count", 0) > 0:
+            raise RuntimeError(
+                "Chromium WebStorage/QuotaManager database is locked; close all browsers completely and retry."
+            )
+
+    if not audit["hits"] and not purge_deep_shared_caches:
+        return {**audit, "cleaned_count": 0, "failed_paths": [], "backup_dir": None}
+
+    tx = BackupTransaction(backup_root, label="ces-browser-sites")
+    cleaned: List[Dict[str, Any]] = []
+    failed_paths: List[Dict[str, Any]] = []
+    for item in audit["hits"]:
+        p = Path(item["path"])
+        if not p.exists():
+            continue
+        entry = tx.quarantine_move(p, scope="browser", use_os_trash=use_os_trash)
+        cleaned.append({"path": str(p), "operation": entry["operation"]})
+
+    # Optional deep purge of shared Chromium & Firefox caches (WITH real OS cache roots + SQLite -wal/-shm/-journal sidecars!)
+    def _quarantine_with_sidecars(dp: Path) -> None:
+        targets = [dp]
+        if dp.is_file():
+            for sfx in ("-wal", "-shm", "-journal"):
+                sc = dp.with_name(dp.name + sfx)
+                if sc.exists():
+                    targets.append(sc)
+        for t in targets:
+            try:
+                entry = tx.quarantine_move(t, scope="browser-deep-cache", use_os_trash=use_os_trash)
+                cleaned.append({"path": str(t), "operation": entry["operation"]})
+            except OSError as exc:
+                failed_paths.append({"path": str(t), "error": str(exc)})
+
+    if purge_deep_shared_caches:
+        deep_rel_paths = (
+            Path("Local Storage") / "leveldb",
+            Path("Session Storage"),
+            Path("Service Worker"),
+            Path("SharedStorage"),
+            Path("Shared Dictionary"),
+            Path("Network") / "TransportSecurity",
+            Path("Network") / "Network Persistent State",
+            Path("Network") / "Trust Tokens",
+            Path("Network") / "Reporting and NEL",
+            Path("WebStorage") / "QuotaManager",
+            Path("QuotaManager"),
+            Path("DIPS"),
+            Path("Visited Links"),
+            Path("Cache") / "Cache_Data",
+            Path("Code Cache"),
+            Path("GPUCache"),
+            Path("DawnCache"),
+            Path("DawnGraphiteCache"),
+            Path("DawnWebGPUCache"),
+            Path("Sessions"),
+            Path("Local Extension Settings"),
+            Path("Sync Extension Settings"),
+            Path("Storage") / "ext",
+        )
+        target_doms_eff = resolve_target_domains(domains, include_antifraud=include_antifraud_domains)
+        for _, root in all_chromium_user_data_roots(home=home, platform_name=platform_name):
+            for prof in _iter_chromium_profiles(root):
+                for rel in deep_rel_paths:
+                    dp = prof / rel
+                    if dp.exists():
+                        _quarantine_with_sidecars(dp)
+                # Surgically scrub target-domain site settings & zoom entries from Chromium Preferences
+                pref_f = prof / "Preferences"
+                if pref_f.is_file():
+                    try:
+                        pdata = json.loads(pref_f.read_text(encoding="utf-8-sig"))
+                        if isinstance(pdata, dict):
+                            p_changed = False
+                            prof_node = pdata.get("profile")
+                            if isinstance(prof_node, dict):
+                                cs = prof_node.get("content_settings")
+                                if isinstance(cs, dict) and isinstance(cs.get("exceptions"), dict):
+                                    for exc_map in cs["exceptions"].values():
+                                        if isinstance(exc_map, dict):
+                                            for k in [k for k in list(exc_map.keys()) if _matches_domain(str(k), target_doms_eff)]:
+                                                del exc_map[k]
+                                                p_changed = True
+                                for zkey in ("per_host_zoom_levels",):
+                                    zmap = prof_node.get(zkey)
+                                    if isinstance(zmap, dict):
+                                        for k in [k for k in list(zmap.keys()) if _matches_domain(str(k), target_doms_eff)]:
+                                            del zmap[k]
+                                            p_changed = True
+                            part_node = pdata.get("partition")
+                            if isinstance(part_node, dict) and isinstance(part_node.get("per_host_zoom_levels"), dict):
+                                for zsub in part_node["per_host_zoom_levels"].values():
+                                    if isinstance(zsub, dict):
+                                        for k in [k for k in list(zsub.keys()) if _matches_domain(str(k), target_doms_eff)]:
+                                            del zsub[k]
+                                            p_changed = True
+                            if p_changed:
+                                tx.snapshot_copy(pref_f, scope="browser-deep-cache", note="Pre-scrub Preferences site exceptions")
+                                atomic_write_text(pref_f, json.dumps(pdata, ensure_ascii=False, indent=2) + "\n")
+                                cleaned.append({"path": str(pref_f), "operation": "scrub-preferences"})
+                    except Exception:
+                        pass
+
+        # Real OS Chromium HTTP/Code cache directories (macOS ~/Library/Caches, Linux ~/.cache, Windows Opera LOCALAPPDATA)
+        plat_eff = platform_name or sys.platform
+        h_eff = home or Path.home()
+        explicit_home = home is not None
+        os_chromium_cache_roots: List[Path] = []
+        if plat_eff == "darwin":
+            caches = h_eff / "Library" / "Caches"
+            os_chromium_cache_roots.extend(
+                [
+                    caches / "Google" / "Chrome",
+                    caches / "Google" / "Chrome Beta",
+                    caches / "Google" / "Chrome Canary",
+                    caches / "Microsoft Edge",
+                    caches / "Microsoft Edge Beta",
+                    caches / "BraveSoftware" / "Brave-Browser",
+                    caches / "Vivaldi",
+                    caches / "company.thebrowser.Browser",
+                    caches / "Arc",
+                    caches / "com.operasoftware.Opera",
+                ]
+            )
+            # Safari deep HSTS & sandbox cache cleanup (TCC-safe)
+            for saf_deep in (
+                h_eff / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "Cookies" / "HSTS.plist",
+                h_eff / "Library" / "Cookies" / "HSTS.plist",
+                h_eff / "Library" / "Containers" / "com.apple.Safari" / "Data" / "Library" / "Caches",
+            ):
+                try:
+                    if saf_deep.exists():
+                        _quarantine_with_sidecars(saf_deep)
+                except PermissionError:
+                    failed_paths.append({"path": str(saf_deep), "error": "PermissionError (macOS TCC)"})
+        elif plat_eff == "win32":
+            local_app = (
+                h_eff / "AppData" / "Local"
+                if explicit_home
+                else Path(os.environ.get("LOCALAPPDATA", str(h_eff / "AppData" / "Local")))
+            )
+            os_chromium_cache_roots.extend(
+                [
+                    local_app / "Opera Software" / "Opera Stable" / "Cache",
+                    local_app / "Opera Software" / "Opera Stable" / "Code Cache",
+                    local_app / "Opera Software" / "Opera GX Stable" / "Cache",
+                    local_app / "Opera Software" / "Opera GX Stable" / "Code Cache",
+                ]
+            )
+        else:
+            xdg_cache = h_eff / ".cache" if explicit_home else Path(os.environ.get("XDG_CACHE_HOME", str(h_eff / ".cache")))
+            os_chromium_cache_roots.extend(
+                [
+                    xdg_cache / "google-chrome",
+                    xdg_cache / "chromium",
+                    xdg_cache / "microsoft-edge",
+                    xdg_cache / "BraveSoftware" / "Brave-Browser",
+                    xdg_cache / "vivaldi",
+                    xdg_cache / "opera",
+                    h_eff / "snap" / "chromium" / "common" / ".cache" / "chromium",
+                    h_eff / ".var" / "app" / "com.google.Chrome" / "cache" / "google-chrome",
+                    h_eff / ".var" / "app" / "com.brave.Browser" / "cache" / "BraveSoftware" / "Brave-Browser",
+                ]
+            )
+        for croot in os_chromium_cache_roots:
+            if not croot.is_dir():
+                continue
+            profs = _iter_chromium_profiles(croot)
+            for prof in profs:
+                for sub_c in ("Cache", "Code Cache"):
+                    dp = prof / sub_c
+                    if dp.exists():
+                        _quarantine_with_sidecars(dp)
+            if not profs:
+                for sub_c in ("Cache", "Code Cache", "Cache_Data"):
+                    dp = croot / sub_c
+                    if dp.exists():
+                        _quarantine_with_sidecars(dp)
+            if croot.name == "Cache" and croot.is_dir():
+                _quarantine_with_sidecars(croot)
+
+        ff_deep_paths = (
+            "webappsstore.sqlite",
+            "storage.sqlite",
+            "permissions.sqlite",
+            "content-prefs.sqlite",
+            "SiteSecurityServiceState.txt",
+            "AlternateServices.bin",
+            "security_state",
+            "cache2",
+            "sessionstore.jsonlz4",
+            "sessionstore-backups",
+            "formhistory.sqlite",
+            str(Path("storage") / "ls-archive.sqlite"),
+        )
+        paths = platform_paths(home=home, platform_name=platform_name)
+        ff_profile_roots = list(paths["firefox_roots"])
+        # Real OS Firefox cache2 roots (Windows LOCALAPPDATA, macOS ~/Library/Caches, Linux ~/.cache + Snap/Flatpak!)
+        if plat_eff == "win32":
+            local_app = (
+                h_eff / "AppData" / "Local"
+                if explicit_home
+                else Path(os.environ.get("LOCALAPPDATA", str(h_eff / "AppData" / "Local")))
+            )
+            ff_profile_roots.append(local_app / "Mozilla" / "Firefox" / "Profiles")
+        elif plat_eff == "darwin":
+            ff_profile_roots.append(h_eff / "Library" / "Caches" / "Firefox" / "Profiles")
+        else:
+            xdg_cache = h_eff / ".cache" if explicit_home else Path(os.environ.get("XDG_CACHE_HOME", str(h_eff / ".cache")))
+            ff_profile_roots.extend(
+                [
+                    xdg_cache / "mozilla" / "firefox",
+                    h_eff / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
+                    h_eff / "snap" / "firefox" / "common" / ".cache" / "mozilla" / "firefox",
+                    h_eff / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+                    h_eff / ".var" / "app" / "org.mozilla.firefox" / "cache" / "mozilla" / "firefox",
+                ]
+            )
+        for root in ff_profile_roots:
+            if not root.is_dir():
+                continue
+            for prof in sorted(root.iterdir()):
+                if not prof.is_dir():
+                    continue
+                for rel_s in ff_deep_paths:
+                    dp = prof / rel_s
+                    if dp.exists():
+                        _quarantine_with_sidecars(dp)
+                # Surgically strip target-domain saved credentials from Firefox logins.json / logins-backup.json
+                for login_fname in ("logins.json", "logins-backup.json"):
+                    lf = prof / login_fname
+                    if lf.is_file():
+                        try:
+                            ldata = json.loads(lf.read_text(encoding="utf-8-sig"))
+                            if isinstance(ldata, dict) and isinstance(ldata.get("logins"), list):
+                                orig_len = len(ldata["logins"])
+                                kept_logins = [
+                                    item
+                                    for item in ldata["logins"]
+                                    if not (
+                                        isinstance(item, dict)
+                                        and any(
+                                            _matches_domain(str(item.get(k) or ""), target_doms_eff)
+                                            for k in ("hostname", "httpRealm", "formSubmitURL")
+                                        )
+                                    )
+                                ]
+                                if len(kept_logins) < orig_len:
+                                    ldata["logins"] = kept_logins
+                                    tx.snapshot_copy(lf, scope="browser-deep-cache", note=f"Pre-scrub Firefox {login_fname}")
+                                    atomic_write_text(lf, json.dumps(ldata, ensure_ascii=False, indent=2) + "\n")
+                                    cleaned.append({"path": str(lf), "operation": "scrub-firefox-logins"})
+                        except Exception:
+                            pass
+
+    return {
+        **audit,
+        "cleaned_count": len(cleaned),
+        "cleaned": cleaned,
+        "failed_paths": failed_paths,
+        "backup_dir": str(tx.run_dir) if cleaned else None,
+    }

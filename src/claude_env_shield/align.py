@@ -1,0 +1,365 @@
+"""Cross-platform OS timezone alignment helper and Claude Code CLI runtime inspector."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional
+
+
+# Global IANA -> Windows tzutil ID mappings (North America, Europe, APAC, LATAM, MEA, UTC + legacy aliases)
+IANA_TO_WINDOWS_TZ: Dict[str, str] = {
+    "America/Los_Angeles": "Pacific Standard Time",
+    "US/Pacific": "Pacific Standard Time",
+    "America/Vancouver": "Pacific Standard Time",
+    "America/Tijuana": "Pacific Standard Time (Mexico)",
+    "America/Anchorage": "Alaskan Standard Time",
+    "Pacific/Honolulu": "Hawaiian Standard Time",
+    "America/Denver": "Mountain Standard Time",
+    "US/Mountain": "Mountain Standard Time",
+    "America/Edmonton": "Mountain Standard Time",
+    "America/Boise": "Mountain Standard Time",
+    "America/Phoenix": "US Mountain Standard Time",
+    "America/Chicago": "Central Standard Time",
+    "US/Central": "Central Standard Time",
+    "America/Winnipeg": "Central Standard Time",
+    "America/Regina": "Canada Central Standard Time",
+    "America/Mexico_City": "Central Standard Time (Mexico)",
+    "America/New_York": "Eastern Standard Time",
+    "US/Eastern": "Eastern Standard Time",
+    "America/Detroit": "Eastern Standard Time",
+    "America/Kentucky/Louisville": "Eastern Standard Time",
+    "America/Indiana/Indianapolis": "US Eastern Standard Time",
+    "America/Toronto": "Eastern Standard Time",
+    "America/Montreal": "Eastern Standard Time",
+    "America/Halifax": "Atlantic Standard Time",
+    "America/St_Johns": "Newfoundland Standard Time",
+    "America/Bogota": "SA Pacific Standard Time",
+    "America/Lima": "SA Pacific Standard Time",
+    "America/Santiago": "Pacific SA Standard Time",
+    "America/Sao_Paulo": "E. South America Standard Time",
+    "America/Buenos_Aires": "Argentina Standard Time",
+    "Atlantic/Reykjavik": "Greenwich Standard Time",
+    "Europe/London": "GMT Standard Time",
+    "Europe/Dublin": "GMT Standard Time",
+    "Europe/Lisbon": "GMT Standard Time",
+    "Europe/Paris": "Romance Standard Time",
+    "Europe/Madrid": "Romance Standard Time",
+    "Europe/Brussels": "Romance Standard Time",
+    "Europe/Copenhagen": "Romance Standard Time",
+    "Europe/Berlin": "W. Europe Standard Time",
+    "Europe/Amsterdam": "W. Europe Standard Time",
+    "Europe/Zurich": "W. Europe Standard Time",
+    "Europe/Rome": "W. Europe Standard Time",
+    "Europe/Stockholm": "W. Europe Standard Time",
+    "Europe/Oslo": "W. Europe Standard Time",
+    "Europe/Vienna": "W. Europe Standard Time",
+    "Europe/Luxembourg": "W. Europe Standard Time",
+    "Europe/Warsaw": "Central European Standard Time",
+    "Europe/Zagreb": "Central European Standard Time",
+    "Europe/Prague": "Central Europe Standard Time",
+    "Europe/Budapest": "Central Europe Standard Time",
+    "Europe/Bratislava": "Central Europe Standard Time",
+    "Europe/Belgrade": "Central Europe Standard Time",
+    "Europe/Athens": "GTB Standard Time",
+    "Europe/Bucharest": "GTB Standard Time",
+    "Europe/Helsinki": "FLE Standard Time",
+    "Europe/Sofia": "FLE Standard Time",
+    "Europe/Tallinn": "FLE Standard Time",
+    "Europe/Riga": "FLE Standard Time",
+    "Europe/Vilnius": "FLE Standard Time",
+    "Europe/Kyiv": "FLE Standard Time",
+    "Europe/Kiev": "FLE Standard Time",
+    "Europe/Istanbul": "Turkey Standard Time",
+    "Africa/Cairo": "Egypt Standard Time",
+    "Africa/Nairobi": "E. Africa Standard Time",
+    "Africa/Johannesburg": "South Africa Standard Time",
+    "Asia/Jerusalem": "Israel Standard Time",
+    "Asia/Riyadh": "Arab Standard Time",
+    "Asia/Dubai": "Arabian Standard Time",
+    "Asia/Kolkata": "India Standard Time",
+    "Asia/Calcutta": "India Standard Time",
+    "Asia/Bangkok": "SE Asia Standard Time",
+    "Asia/Jakarta": "SE Asia Standard Time",
+    "Asia/Ho_Chi_Minh": "SE Asia Standard Time",
+    "Asia/Singapore": "Singapore Standard Time",
+    "Asia/Kuala_Lumpur": "Singapore Standard Time",
+    "Asia/Manila": "Singapore Standard Time",
+    "Asia/Taipei": "Taipei Standard Time",
+    "Asia/Tokyo": "Tokyo Standard Time",
+    "Asia/Seoul": "Korea Standard Time",
+    "Australia/Sydney": "AUS Eastern Standard Time",
+    "Australia/Melbourne": "AUS Eastern Standard Time",
+    "Australia/Hobart": "Tasmania Standard Time",
+    "Australia/Brisbane": "E. Australia Standard Time",
+    "Australia/Adelaide": "Cen. Australia Standard Time",
+    "Australia/Darwin": "AUS Central Standard Time",
+    "Australia/Perth": "W. Australia Standard Time",
+    "Pacific/Auckland": "New Zealand Standard Time",
+    "UTC": "UTC",
+    "Etc/UTC": "UTC",
+}
+
+# Recommended default BCP-47 browser language per exit IP ISO-3166 country code
+COUNTRY_TO_DEFAULT_LANG: Dict[str, str] = {
+    "US": "en-US",
+    "GB": "en-GB",
+    "UK": "en-GB",
+    "CA": "en-CA",
+    "AU": "en-AU",
+    "NZ": "en-NZ",
+    "IE": "en-IE",
+    "SG": "en-SG",
+    "JP": "ja-JP",
+    "KR": "ko-KR",
+    "DE": "de-DE",
+    "AT": "de-AT",
+    "CH": "de-CH",
+    "FR": "fr-FR",
+    "BE": "fr-BE",
+    "ES": "es-ES",
+    "IT": "it-IT",
+    "NL": "nl-NL",
+    "PL": "pl-PL",
+    "CZ": "cs-CZ",
+    "HU": "hu-HU",
+    "SE": "sv-SE",
+    "NO": "nb-NO",
+    "DK": "da-DK",
+    "FI": "fi-FI",
+    "PT": "pt-PT",
+    "BR": "pt-BR",
+    "MX": "es-MX",
+    "AR": "es-AR",
+    "CL": "es-CL",
+    "CO": "es-CO",
+    "TW": "zh-TW",
+    "IN": "en-IN",
+    "TH": "th-TH",
+    "ID": "id-ID",
+    "VN": "vi-VN",
+    "PH": "en-PH",
+    "MY": "en-MY",
+    "AE": "en-AE",
+    "IL": "he-IL",
+    "ZA": "en-ZA",
+    "TR": "tr-TR",
+    "GR": "el-GR",
+    "RO": "ro-RO",
+    "UA": "uk-UA",
+}
+
+
+def recommended_lang_for_country(country_code: Optional[str], default: str = "en-US") -> str:
+    """Return a region-aligned BCP-47 language tag for an exit IP ISO-3166 country code."""
+    cc = str(country_code or "").strip().upper()
+    return COUNTRY_TO_DEFAULT_LANG.get(cc, default)
+
+
+def resolve_windows_timezone_id(tz_input: str) -> str:
+    cleaned = tz_input.strip()
+    return IANA_TO_WINDOWS_TZ.get(cleaned, cleaned)
+
+
+def _read_unix_current_tz(*, platform_name: Optional[str] = None) -> str:
+    """Read the actual OS-level Unix timezone (ignoring process TZ env var so OS checks are honest)."""
+    plat = platform_name or sys.platform
+    try:
+        lt = Path("/etc/localtime")
+        if lt.is_symlink():
+            target = str(os.readlink(lt)).replace("\\", "/")
+            if "/zoneinfo/" in target:
+                return target.split("/zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    try:
+        etc_tz = Path("/etc/timezone")
+        if etc_tz.is_file():
+            val = etc_tz.read_text(encoding="utf-8", errors="ignore").strip()
+            if val:
+                return val
+    except OSError:
+        pass
+    if plat.startswith("linux") and shutil.which("timedatectl"):
+        try:
+            p = subprocess.run(
+                ["timedatectl", "show", "-p", "Timezone", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if p.returncode == 0 and p.stdout.strip():
+                return p.stdout.strip()
+        except Exception:
+            pass
+    if plat == "darwin" and shutil.which("systemsetup"):
+        try:
+            p = subprocess.run(["systemsetup", "-gettimezone"], capture_output=True, text=True, timeout=4)
+            if p.returncode == 0 and "time zone:" in p.stdout.lower():
+                return p.stdout.split(":", 1)[1].strip()
+        except Exception:
+            pass
+    return ""
+
+
+def align_os_timezone(
+    target_tz: str,
+    *,
+    apply: bool = False,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Preview or apply OS timezone alignment cleanly across Windows, macOS, and Linux."""
+    plat = platform_name or sys.platform
+    if plat == "win32":
+        win_tz = resolve_windows_timezone_id(target_tz)
+        current = ""
+        try:
+            cur = subprocess.run(["tzutil.exe", "/g"], capture_output=True, text=True, timeout=5)
+            current = cur.stdout.strip()
+        except Exception:
+            pass
+        cmd = ["tzutil.exe", "/s", win_tz]
+        if not apply:
+            return {
+                "platform": "win32",
+                "mode": "dry-run",
+                "current_timezone": current,
+                "target_timezone": win_tz,
+                "already_aligned": current.lower() == win_tz.lower(),
+                "command": " ".join(f'"{c}"' if " " in c else c for c in cmd),
+            }
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if proc.returncode != 0:
+            raise RuntimeError(f"tzutil failed (exit {proc.returncode}). Administrator privileges may be required.")
+        after = subprocess.run(["tzutil.exe", "/g"], capture_output=True, text=True, timeout=5).stdout.strip()
+        return {
+            "platform": "win32",
+            "mode": "apply",
+            "before_timezone": current,
+            "after_timezone": after,
+            "aligned": after.lower() == win_tz.lower(),
+        }
+
+    current_unix = _read_unix_current_tz(platform_name=plat)
+    if plat == "darwin":
+        cmd = ["systemsetup", "-settimezone", target_tz]
+        if not apply:
+            return {
+                "platform": "darwin",
+                "mode": "guided",
+                "current_timezone": current_unix,
+                "target_timezone": target_tz,
+                "already_aligned": bool(current_unix and current_unix.lower() == target_tz.strip().lower()),
+                "command": f"sudo systemsetup -settimezone {target_tz}",
+            }
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"systemsetup failed (exit {proc.returncode}). Run with sudo: sudo systemsetup -settimezone {target_tz}"
+            )
+        after = _read_unix_current_tz(platform_name=plat)
+        aligned_ok = bool(after and after.strip().lower() == target_tz.strip().lower())
+        return {
+            "platform": "darwin",
+            "mode": "apply",
+            "before_timezone": current_unix,
+            "after_timezone": after,
+            "aligned": aligned_ok,
+        }
+
+    cmd_linux = ["timedatectl", "set-timezone", target_tz]
+    if not apply:
+        return {
+            "platform": plat,
+            "mode": "guided",
+            "current_timezone": current_unix,
+            "target_timezone": target_tz,
+            "already_aligned": bool(current_unix and current_unix.lower() == target_tz.strip().lower()),
+            "command": f"sudo timedatectl set-timezone {target_tz}",
+        }
+    proc = subprocess.run(cmd_linux, capture_output=True, text=True, timeout=10)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"timedatectl failed (exit {proc.returncode}). Run with sudo: sudo timedatectl set-timezone {target_tz}"
+        )
+    after = _read_unix_current_tz(platform_name=plat)
+    aligned_ok = bool(after and after.strip().lower() == target_tz.strip().lower())
+    return {
+        "platform": plat,
+        "mode": "apply",
+        "before_timezone": current_unix,
+        "after_timezone": after,
+        "aligned": aligned_ok,
+    }
+
+
+def _detect_install_method(exe_path: str) -> str:
+    low = exe_path.lower().replace("\\", "/")
+    if "/.bun/" in low or "bun" in low:
+        return "bun"
+    if "/npm" in low or "node_modules" in low or "nvm" in low:
+        return "npm"
+    if "/homebrew/" in low or "/opt/homebrew/" in low or "/linuxbrew/" in low:
+        return "homebrew"
+    if "winget" in low:
+        return "winget"
+    if "/.local/bin/" in low or "/.claude/local/" in low:
+        return "native"
+    return "unknown"
+
+
+def inspect_claude_cli(*, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Detect Claude Code CLI binary, install method, version, Node.js runtime, and routing env vars."""
+    env_map = env if env is not None else dict(os.environ)
+    claude_bin = shutil.which("claude")
+    node_bin = shutil.which("node")
+
+    claude_version: Optional[str] = None
+    if claude_bin:
+        try:
+            proc = subprocess.run(
+                [claude_bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0:
+                claude_version = proc.stdout.strip().splitlines()[0]
+        except Exception:
+            pass
+
+    node_version: Optional[str] = None
+    if node_bin:
+        try:
+            proc = subprocess.run([node_bin, "--version"], capture_output=True, text=True, timeout=5)
+            if proc.returncode == 0:
+                node_version = proc.stdout.strip()
+        except Exception:
+            pass
+
+    active_env_flags: Dict[str, bool] = {
+        key: bool(env_map.get(key))
+        for key in (
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CONFIG_DIR",
+            "DISABLE_TELEMETRY",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        )
+    }
+
+    return {
+        "claude_installed": bool(claude_bin),
+        "claude_path": claude_bin,
+        "install_method": _detect_install_method(claude_bin) if claude_bin else None,
+        "claude_version": claude_version,
+        "node_installed": bool(node_bin),
+        "node_version": node_version,
+        "active_env_flags": active_env_flags,
+    }

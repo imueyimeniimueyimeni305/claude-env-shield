@@ -1,0 +1,649 @@
+"""Generic, parameterized fail-closed Clash/Mihomo hardening & transaction planner.
+
+Transforms a user's Clash configuration into a strict fail-closed egress policy:
+  1. Rewrites non-LAN DIRECT rules to the configured residential proxy group.
+  2. Pins DNS over HTTPS (DoH) through the upstream relay group & disables IPv6 DNS.
+  3. Enables TUN auto-route with exact /32 route-exclude-address entries for remote
+     management endpoints (RDP / remote desktop) so remote admins never lock themselves out.
+  4. Extracts fixed IPv4 first-hop proxies to compute exact physical-NIC Block prefixes.
+  5. Generates an idempotent JS override wrapper so future Clash Verge profile
+     re-synthesis keeps the fail-closed policy intact.
+"""
+
+from __future__ import annotations
+
+import copy
+import ipaddress
+import json
+from pathlib import Path
+import socket
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+
+from .cidr import compute_physical_block_prefixes
+
+
+LAN_NETWORKS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+)
+
+DEFAULT_DOH_SERVERS = (
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+)
+
+# High-priority anti-split-brain domains pinned strictly to Residential-Exit ABOVE any App-Direct rules
+RESIDENTIAL_PINNED_DOMAINS: Sequence[str] = (
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "claudeusercontent.com",
+    "stripe.com",
+    "stripe.network",
+    "link.com",
+    "challenges.cloudflare.com",
+    "cloudflareinsights.com",
+    "accounts.google.com",
+    "appleid.apple.com",
+    "idmsa.apple.com",
+    "gstatic.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "arkoselabs.com",
+    "funcaptcha.com",
+    "sentry.io",
+    "statsigapi.net",
+    "segment.io",
+    "intercom.io",
+    "intercomcdn.com",
+    "stun.cloudflare.com",
+    "stun.l.google.com",
+    "stun1.l.google.com",
+    "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
+    "ipify.org",
+    "ipwho.is",
+    "ipapi.co",
+    "ifconfig.me",
+    "icanhazip.com",
+    "browserleaks.com",
+)
+
+# Global QUIC UDP/443 & UDP/8443 block rules so browsers/clients fall back cleanly to proxied TCP
+QUIC_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+QUIC_8443_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT"
+
+
+def _is_lan_rule(parts: Sequence[str]) -> bool:
+    if len(parts) < 2:
+        return False
+    kind = parts[0].strip().upper()
+    payload = parts[1].strip().upper()
+    if kind == "GEOIP" and payload == "LAN":
+        return True
+    if kind == "GEOSITE" and payload == "PRIVATE":
+        return True
+    if kind == "IP-CIDR":
+        try:
+            net = ipaddress.ip_network(parts[1].strip(), strict=False)
+            return net.version == 4 and (
+                net.is_link_local or any(net.subnet_of(lan) for lan in LAN_NETWORKS)
+            )
+        except ValueError:
+            return False
+    return False
+
+
+_CN_RULESET_NAMES = frozenset(
+    {"cn", "cncidr", "cn-cidr", "china", "china-ip", "china-domain", "direct", "geolocation-cn", "gfw-direct"}
+)
+
+
+def _is_cn_domestic_rule(parts: Sequence[str]) -> bool:
+    """Detect explicit CN domestic routing rules (GEOIP/GEOSITE/DOMAIN-SUFFIX/RULE-SET)."""
+    if len(parts) < 2:
+        return False
+    kind = parts[0].strip().upper()
+    payload = parts[1].strip().lower()
+    if kind == "GEOIP" and payload == "cn":
+        return True
+    if kind == "GEOSITE" and payload in ("cn", "geolocation-cn"):
+        return True
+    if kind == "DOMAIN-SUFFIX" and payload == "cn":
+        return True
+    if kind == "RULE-SET" and (payload in _CN_RULESET_NAMES or payload.endswith("-cn") or payload.startswith("cn-")):
+        return True
+    return False
+
+
+def _rule_action_index(parts: Sequence[str]) -> Optional[int]:
+    """Return the index of the Clash rule action/target token without touching payloads."""
+    if len(parts) < 2:
+        return None
+    if parts[0].strip().upper() == "MATCH":
+        return 1
+    if len(parts) < 3:
+        return None
+    idx = len(parts) - 1
+    while idx > 1 and parts[idx].strip().upper() in ("NO-RESOLVE", "SRC"):
+        idx -= 1
+    return idx if idx >= 2 else None
+
+
+def _has_domain_first_hop(cfg: Dict[str, Any]) -> bool:
+    """Return True if any first-hop proxy uses a domain server or if proxy-providers are present."""
+    providers = cfg.get("proxy-providers")
+    if isinstance(providers, dict) and len(providers) > 0:
+        return True
+    for proxy in cfg.get("proxies") or []:
+        if not isinstance(proxy, dict) or proxy.get("dialer-proxy"):
+            continue
+        srv = str(proxy.get("server") or "").strip()
+        if not srv:
+            continue
+        try:
+            ipaddress.ip_address(srv)
+        except ValueError:
+            return True
+    return False
+
+
+def _safe_int_port(val: Any) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return -1
+
+
+def harden_clash_config(
+    cfg: Dict[str, Any],
+    *,
+    residential_group: str = "Residential-Exit",
+    upstream_group: Optional[str] = "Upstream-Relay",
+    management_ips: Iterable[str] = (),
+    enable_auto_route: bool = True,
+    preserve_process_direct_rules: bool = True,
+    doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
+    listener_port: Optional[int] = 7898,
+    resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
+) -> Dict[str, Any]:
+    """Return a hardened copy of a Clash/Mihomo config dict (supports both chained and single-hop setups)."""
+    out = copy.deepcopy(cfg)
+    mgmt_list = list(management_ips)
+
+    # 0. Scrub DIRECT/COMPATIBLE out of ALL proxy-groups FIRST, then choose a valid outbound
+    #    non-residential daily group (NEVER a Default-Direct/AdBlock group turned into ['REJECT']!).
+    groups = out.get("proxy-groups")
+    has_res_group = False
+    group_names_present: set[str] = set()
+    cleaned_groups: List[Dict[str, Any]] = []
+    if isinstance(groups, list):
+        for g in groups:
+            if not isinstance(g, dict) or not g.get("name"):
+                continue
+            gname = str(g.get("name"))
+            group_names_present.add(gname)
+            if gname == residential_group:
+                has_res_group = True
+            has_use = bool(g.get("use"))
+            if "proxies" in g and isinstance(g.get("proxies"), list):
+                filtered = [
+                    m for m in g["proxies"] if str(m).strip().upper() not in ("DIRECT", "COMPATIBLE")
+                ]
+                if filtered:
+                    g["proxies"] = filtered
+                elif not has_use:
+                    g["proxies"] = ["REJECT"]
+                else:
+                    g["proxies"] = []
+            cleaned_groups.append(g)
+
+    non_res_daily_group: Optional[str] = None
+    for g in cleaned_groups:
+        gname = str(g.get("name"))
+        if gname in (residential_group, upstream_group):
+            continue
+        low = gname.lower()
+        if any(bad in low for bad in ("direct", "reject", "adblock", "block")):
+            continue
+        if not any(tok in low for tok in ("daily", "proxy", "default", "global", "auto", "select")):
+            continue
+        has_use = bool(g.get("use"))
+        members = [str(m).strip() for m in (g.get("proxies") or [])]
+        non_reject_members = [m for m in members if m.upper() != "REJECT"]
+        if not has_use and not non_reject_members:
+            continue
+        if not has_use and non_reject_members == [residential_group]:
+            continue
+        non_res_daily_group = gname
+        break
+
+    if non_res_daily_group is None and upstream_group and upstream_group in group_names_present and upstream_group != residential_group:
+        non_res_daily_group = upstream_group
+
+    occupied_core_ports = {
+        _safe_int_port(out.get(k)) for k in ("mixed-port", "port", "socks-port") if _safe_int_port(out.get(k)) > 0
+    }
+    if has_res_group and listener_port is not None:
+        eff_lport = int(listener_port)
+        while eff_lport in occupied_core_ports and eff_lport < 65535:
+            eff_lport += 1
+        listeners = list(out.get("listeners") or []) if isinstance(out.get("listeners"), list) else []
+        # Deduplicate by name ('ces-residential-mixed') OR port so re-runs with a different port never duplicate!
+        existing_l = next(
+            (
+                l
+                for l in listeners
+                if isinstance(l, dict)
+                and (str(l.get("name") or "") == "ces-residential-mixed" or _safe_int_port(l.get("port")) == eff_lport)
+            ),
+            None,
+        )
+        if existing_l is not None:
+            existing_l["port"] = eff_lport
+            existing_l["listen"] = "127.0.0.1"
+            existing_l["proxy"] = residential_group
+            existing_l["udp"] = True
+        else:
+            listeners.append(
+                {
+                    "name": "ces-residential-mixed",
+                    "type": "mixed",
+                    "port": eff_lport,
+                    "listen": "127.0.0.1",
+                    "proxy": residential_group,
+                    "udp": True,
+                }
+            )
+        out["listeners"] = listeners
+
+    def _rewrite_rule_list(raw_rules: Sequence[Any]) -> List[str]:
+        rewritten: List[str] = []
+        for raw_rule in raw_rules:
+            parts = [p.strip() for p in str(raw_rule).split(",")]
+            upper_parts = [p.upper() for p in parts]
+            target_idx = _rule_action_index(parts)
+            if target_idx is not None and upper_parts[target_idx] in ("DIRECT", "COMPATIBLE"):
+                is_local = _is_lan_rule(parts)
+                # Only preserve pinned PROCESS-PATH (NEVER spoofable PROCESS-NAME!)
+                is_scoped_proc = preserve_process_direct_rules and upper_parts[0] == "PROCESS-PATH"
+                if not is_local and not is_scoped_proc:
+                    # Route CN domestic rules to non-residential proxy group (when present) so domestic traffic
+                    # does NOT pollute clean static residential exit reputation or burn residential quota!
+                    if _is_cn_domestic_rule(parts) and non_res_daily_group:
+                        parts[target_idx] = non_res_daily_group
+                    else:
+                        parts[target_idx] = residential_group
+            rewritten.append(",".join(parts))
+        return rewritten
+
+    # 1. Rewrite non-LAN DIRECT/COMPATIBLE rules & sub-rules, and prepend QUIC UDP/443+8443 REJECT
+    #    + AI/Stripe/Cloudflare/OAuth/STUN/IP-check rules ABOVE App-Direct!
+    #    Also initialize rules on full proxy configs that omitted the `rules` key (while leaving startup stubs untouched).
+    is_full_profile = "rules" in out or isinstance(out.get("proxies"), list) or isinstance(out.get("proxy-groups"), list)
+    if is_full_profile:
+        hardened_rules = _rewrite_rule_list(out.get("rules") or [])
+        pinned_top = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE] + [
+            f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS
+        ]
+        dedup_existing = [r for r in hardened_rules if r not in pinned_top]
+        out["rules"] = pinned_top + dedup_existing
+
+    if isinstance(out.get("sub-rules"), dict):
+        for sr_name, sr_rules in list(out["sub-rules"].items()):
+            if isinstance(sr_rules, list):
+                out["sub-rules"][sr_name] = _rewrite_rule_list(sr_rules)
+
+    # 2. Enforce complete fail-closed DoH DNS + fake-ip + strip direct-nameserver/respect-rules/wildcard fake-ip-filter.
+    #    Preserve any existing user-pinned static `hosts:` entries and merge resolved first-hop IPv4 mappings!
+    existing_hosts = dict(out.get("hosts")) if isinstance(out.get("hosts"), dict) else {}
+    pinned_hosts: Dict[str, Any] = dict(existing_hosts)
+    if resolved_first_hop_hosts:
+        for dom, ips in resolved_first_hop_hosts.items():
+            clean_dom = str(dom).strip().lower()
+            valid = sorted({ip for ip in ips if _is_routable_first_hop_ipv4(ip)})
+            if clean_dom and valid:
+                pinned_hosts[clean_dom] = valid[0] if len(valid) == 1 else valid
+
+    has_domain_hop = _has_domain_first_hop(out)
+    dns = out.setdefault("dns", {})
+    if isinstance(dns, dict):
+        eff_doh_group: Optional[str] = None
+        if upstream_group and (not group_names_present or upstream_group in group_names_present):
+            eff_doh_group = upstream_group
+        elif residential_group and (not group_names_present or residential_group in group_names_present):
+            eff_doh_group = residential_group
+        pinned = [f"{url}#{eff_doh_group}" if eff_doh_group else url for url in doh_servers]
+        dns["enable"] = True
+        dns["listen"] = dns.get("listen") or "0.0.0.0:1053"
+        dns["enhanced-mode"] = "fake-ip"
+        dns["fake-ip-range"] = dns.get("fake-ip-range") or "198.18.0.1/16"
+        dns["fake-ip-filter-mode"] = "blacklist"
+        dns["use-hosts"] = bool(pinned_hosts)
+        if isinstance(dns.get("fake-ip-filter"), list):
+            dns["fake-ip-filter"] = [
+                f
+                for f in dns["fake-ip-filter"]
+                if str(f).strip().lower() not in ("*", "+", "+.*", "+.*.*", "**", "geosite:cn", "stun.*")
+            ]
+        dns["nameserver"] = pinned
+        dns["proxy-server-nameserver"] = list(doh_servers) if has_domain_hop else list(pinned)
+        dns["proxy-server-nameserver-policy"] = {}
+        dns["direct-nameserver"] = []
+        dns["direct-nameserver-follow-policy"] = False
+        dns["respect-rules"] = False
+        dns["nameserver-policy"] = {}
+        dns["fallback"] = []
+        dns["default-nameserver"] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+        dns["ipv6"] = False
+    out["ipv6"] = False
+    if pinned_hosts:
+        out["hosts"] = pinned_hosts
+
+    # 3. TUN auto-route + strict-route + dns-hijack + exact /32 management exclusions + sniffer
+    tun = out.setdefault("tun", {})
+    tun["enable"] = True
+    tun["auto-route"] = bool(enable_auto_route)
+    tun["strict-route"] = True
+    tun["dns-hijack"] = ["any:53", "tcp://any:53"]
+    tun.pop("inet6-address", None)
+    tun.pop("inet6-route-address", None)
+    exclusions = list(tun.get("route-exclude-address") or [])
+    for ip_str in mgmt_list:
+        addr = ipaddress.ip_address(str(ip_str).strip())
+        if addr.version != 4:
+            raise ValueError(f"Expected IPv4 management endpoint, got: {ip_str}")
+        exclusions.append(f"{addr}/32")
+    tun["route-exclude-address"] = sorted(set(exclusions))
+
+    out["sniffer"] = {
+        "enable": True,
+        "force-dns-mapping": True,
+        "parse-pure-ip": True,
+        "sniff": {
+            "HTTP": {"ports": [80, "8080-8880"]},
+            "TLS": {"ports": [443, 8443]},
+            "QUIC": {"ports": [443, 8443]},
+        },
+    }
+
+    return out
+
+
+def _load_provider_proxies(cfg: Dict[str, Any], clash_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Expand locally cached `proxy-providers` YAML files (honoring override.dialer-proxy & default cache paths)."""
+    providers = cfg.get("proxy-providers")
+    if not isinstance(providers, dict):
+        return []
+    import yaml
+
+    found: List[Dict[str, Any]] = []
+    for prov_name, prov in providers.items():
+        if not isinstance(prov, dict):
+            continue
+        prov_override = prov.get("override") if isinstance(prov.get("override"), dict) else {}
+        prov_dialer = prov_override.get("dialer-proxy")
+        raw_p = str(prov.get("path") or "").strip()
+        cand_paths: List[Path] = []
+        if raw_p:
+            p = Path(raw_p)
+            cand_paths.append(p if p.is_absolute() or clash_dir is None else (clash_dir / raw_p))
+        elif clash_dir is not None:
+            # Mihomo caches remote-only providers under proxies/<name>
+            cand_paths.extend(
+                [
+                    clash_dir / "proxies" / str(prov_name),
+                    clash_dir / "proxies" / f"{prov_name}.yaml",
+                    clash_dir / "providers" / f"{prov_name}.yaml",
+                ]
+            )
+        cand = next((cp for cp in cand_paths if cp.is_file()), None)
+        if cand is None:
+            continue
+        try:
+            data = yaml.safe_load(cand.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(data.get("proxies"), list):
+                for item in data["proxies"]:
+                    if not isinstance(item, dict):
+                        continue
+                    copied = dict(item)
+                    if prov_dialer and not copied.get("dialer-proxy"):
+                        copied["dialer-proxy"] = prov_dialer
+                    found.append(copied)
+        except Exception:
+            continue
+    return found
+
+
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_DISALLOWED_FIRST_HOP_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    _FAKE_IP_NET,
+    ipaddress.IPv4Network("224.0.0.0/4"),
+    ipaddress.IPv4Network("240.0.0.0/4"),
+)
+
+
+def _is_routable_first_hop_ipv4(raw: str) -> bool:
+    """Return True for valid unicast public IPv4 (rejecting fake-ip 198.18.0.0/15, RFC1918, CGNAT, loopback, multicast)."""
+    try:
+        addr = ipaddress.ip_address(str(raw).strip())
+    except ValueError:
+        return False
+    if addr.version != 4:
+        return False
+    return not any(addr in net for net in _DISALLOWED_FIRST_HOP_NETS)
+
+
+def extract_first_hop_endpoints(
+    cfg: Dict[str, Any],
+    *,
+    resolve_domain_hops: bool = False,
+    resolver: Optional[Callable[[str], List[str]]] = None,
+    clash_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Extract fixed IPv4 first-hop proxy endpoints (proxies & local proxy-providers without dialer-proxy).
+
+    v1.0.0 guarantees:
+      - Expands locally cached `proxy-providers` files when `clash_dir` is provided.
+      - Rejects RFC 2544 Mihomo `198.18.0.0/15` fake-IPs & private IPs during domain resolution.
+      - Emits BOTH TCP and UDP entries when `udp: true` is set on first-hop proxies (ss/trojan/vmess/vless/socks5).
+    """
+    proxies = list(cfg.get("proxies") or [])
+    proxies.extend(_load_provider_proxies(cfg, clash_dir=clash_dir))
+    hops = [p for p in proxies if isinstance(p, dict) and not p.get("dialer-proxy")]
+    if not hops:
+        raise ValueError("No first-hop proxies found in Clash configuration or local proxy-providers.")
+
+    def _default_resolve(host: str) -> List[str]:
+        public: List[str] = []
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+            ips = sorted({str(info[4][0]) for info in infos})
+            # Filter out Clash fake-ip (198.18.0.0/15) & non-routable IPs!
+            public = [ip for ip in ips if _is_routable_first_hop_ipv4(ip)]
+        except OSError:
+            public = []
+        if public:
+            return public
+        # If OS DNS failed (gaierror) or returned fake-ip (198.18.x.x), query DoH JSON fallbacks
+        # (including AliDNS as last-resort bootstrap for regions where 1.1.1.1 is blocked; ONLY for proxy server IPs!).
+        import urllib.parse
+        import urllib.request
+
+        doh_endpoints = (
+            f"https://1.1.1.1/dns-query?name={urllib.parse.quote(host)}&type=A",
+            f"https://dns.google/resolve?name={urllib.parse.quote(host)}&type=A",
+            f"https://dns.alidns.com/resolve?name={urllib.parse.quote(host)}&type=A",
+        )
+        for doh_url in doh_endpoints:
+            try:
+                req = urllib.request.Request(doh_url, headers={"Accept": "application/dns-json"})
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    payload = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                ans_ips = sorted(
+                    {
+                        str(ans.get("data")).strip()
+                        for ans in (payload.get("Answer") or [])
+                        if ans.get("type") == 1 and _is_routable_first_hop_ipv4(str(ans.get("data") or ""))
+                    }
+                )
+                if ans_ips:
+                    return ans_ips
+            except Exception:
+                continue
+        return []
+
+    endpoints: List[Dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+
+    def _append_ep(
+        pname: str,
+        addr_str: str,
+        port_num: int,
+        ptype: str,
+        udp_flag: bool,
+        resolved: bool = False,
+        source_domain: Optional[str] = None,
+    ) -> None:
+        if ptype in ("hysteria", "hysteria2", "tuic", "wireguard"):
+            protos = ["UDP"]
+        elif udp_flag and ptype in ("ss", "shadowsocks", "trojan", "vmess", "vless", "socks5"):
+            protos = ["TCP", "UDP"]
+        else:
+            protos = ["TCP"]
+        for proto in protos:
+            key = (addr_str, port_num, proto)
+            if key in seen:
+                continue
+            seen.add(key)
+            row: Dict[str, Any] = {"name": pname, "address": addr_str, "port": port_num, "protocol": proto}
+            if resolved:
+                row["resolved_from_domain"] = True
+                if source_domain:
+                    row["source_domain"] = source_domain
+            if proto == "UDP" and ptype == "socks5":
+                row["socks5_udp_note"] = "SOCKS5 UDP ASSOCIATE may use ephemeral server ports; prefer chained dialer-proxy for full UDP multiplexing."
+            endpoints.append(row)
+
+    for proxy in hops:
+        server = str(proxy.get("server") or "").strip()
+        ptype = str(proxy.get("type") or "").lower()
+        udp_flag = bool(proxy.get("udp"))
+        port_num = _safe_int_port(proxy.get("port"))
+        if port_num <= 0 or port_num > 65535:
+            continue
+        pname = str(proxy.get("name") or "first-hop")
+
+        parsed_ip = None
+        try:
+            parsed_ip = ipaddress.ip_address(server)
+        except ValueError:
+            parsed_ip = None
+
+        if parsed_ip is not None:
+            if parsed_ip.version != 4:
+                raise ValueError(
+                    f"First-hop proxy '{pname}' uses an IPv6 address ({server}) and must be IPv4 for IPv4 fail-closed guard."
+                )
+            _append_ep(pname, str(parsed_ip), port_num, ptype, udp_flag)
+            continue
+
+        if not resolve_domain_hops:
+            raise ValueError(
+                f"First-hop proxy '{pname}' uses a domain name instead of a fixed IPv4. "
+                "Pin a fixed IPv4 first hop or pass --resolve-domain-hops to resolve current A records."
+            )
+        try:
+            resolved_ips = (resolver or _default_resolve)(server)
+        except Exception:
+            # Skip dead/info subscription nodes gracefully if other valid first-hops resolve
+            continue
+        valid_v4 = [ip for ip in resolved_ips if _is_routable_first_hop_ipv4(ip)]
+        if not valid_v4:
+            continue
+        for rip in valid_v4:
+            _append_ep(pname, rip, port_num, ptype, udp_flag, resolved=True, source_domain=server)
+    if not endpoints:
+        raise ValueError("Could not extract or resolve any valid public IPv4 first-hop proxy endpoints.")
+    return endpoints
+
+
+def build_js_override_wrapper(
+    *,
+    residential_group: str = "Residential-Exit",
+    upstream_group: str = "Upstream-Relay",
+    management_ips: Iterable[str] = (),
+    enable_auto_route: bool = True,
+    marker: str = "// CES_FAIL_CLOSED_GUARD_V1",
+) -> str:
+    """Generate an idempotent fail-closed Clash Verge JS wrapper unified with clash_patcher v0.8.0."""
+    from .clash_patcher import build_hardening_js_block
+
+    block = build_hardening_js_block(
+        residential_group=residential_group,
+        upstream_group=upstream_group,
+        management_ips=management_ips,
+        enable_auto_route=enable_auto_route,
+    )
+    if marker and marker not in block:
+        return f"\n{marker}\n" + block.lstrip("\n")
+    return block
+
+
+def build_guard_plan(
+    cfg: Dict[str, Any],
+    *,
+    residential_group: str = "Residential-Exit",
+    upstream_group: Optional[str] = "Upstream-Relay",
+    management_ips: Iterable[str] = (),
+    app_direct_ips: Iterable[str] = (),
+    enable_auto_route: bool = True,
+    resolve_domain_hops: bool = False,
+    resolver: Optional[Callable[[str], List[str]]] = None,
+    clash_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compute a complete, self-contained guard plan (without touching the host)."""
+    mgmt_list = list(management_ips)
+    app_list = list(app_direct_ips)
+    hops = extract_first_hop_endpoints(
+        cfg,
+        resolve_domain_hops=resolve_domain_hops,
+        resolver=resolver,
+        clash_dir=clash_dir,
+    )
+    resolved_hosts_map: Dict[str, List[str]] = {}
+    for h in hops:
+        src_dom = str(h.get("source_domain") or "").strip().lower()
+        if src_dom and h.get("address"):
+            resolved_hosts_map.setdefault(src_dom, []).append(str(h["address"]))
+    hardened = harden_clash_config(
+        cfg,
+        residential_group=residential_group,
+        upstream_group=upstream_group,
+        management_ips=mgmt_list,
+        enable_auto_route=enable_auto_route,
+        resolved_first_hop_hosts=resolved_hosts_map or None,
+    )
+    block_prefixes = compute_physical_block_prefixes(
+        first_hop_ips=[h["address"] for h in hops],
+        management_ips=mgmt_list,
+        app_direct_ips=app_list,
+    )
+    return {
+        "first_hops": hops,
+        "management_count": len(mgmt_list),
+        "app_direct_count": len(app_list),
+        "physical_block_prefixes": block_prefixes,
+        "physical_block_prefix_count": len(block_prefixes),
+        "hardened_config": hardened,
+    }

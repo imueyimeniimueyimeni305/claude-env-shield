@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
+venv/
+
+# Private runtime artifacts & local backups (NEVER commit)
+*.private.json
+*.private.txt
+*.wfw
+*.clixml
+*.before
+*.candidate
+.ces-backups/
+runs/
+shield-config.json
+clash-base.yaml
+clash-override.js
+claude-privacy.env
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

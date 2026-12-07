@@ -1,0 +1,913 @@
+"""Cross-platform OS, browser, Clash drift, privacy, and 0-100 health score doctor."""
+
+from __future__ import annotations
+
+import json
+import locale
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+from .align import inspect_claude_cli
+from .ban_ledger import check_ban_ledger_collisions
+from .browser_ops import default_browser_profiles_dir
+from .clash_client import default_clash_verge_dir, inspect_clash_runtime_state
+from .cleanup import audit_environment, platform_paths
+from .privacy import audit_privacy_flags
+from .probes import run_network_probes
+from .redaction import redact_structure
+
+UNSUPPORTED_COUNTRY_CODES = frozenset({"CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"})
+
+# Exact, non-overlapping regional timezone alias groups (v1.1.0: expanded global coverage & Prague fix!)
+_TZ_ALIAS_GROUPS = (
+    ("pacific standard time", "pacific daylight time", "pacific standard time (mexico)", "america/los_angeles", "us/pacific", "america/vancouver", "america/tijuana", "los_angeles", "los angeles", "pst", "pdt", "vancouver"),
+    ("alaskan standard time", "america/anchorage", "anchorage"),
+    ("hawaiian standard time", "pacific/honolulu", "honolulu"),
+    ("mountain standard time", "us mountain standard time", "america/denver", "us/mountain", "america/edmonton", "america/boise", "america/phoenix", "denver", "phoenix", "edmonton", "boise", "mst", "mdt"),
+    ("central standard time", "central daylight time", "central standard time (mexico)", "canada central standard time", "america/chicago", "us/central", "america/winnipeg", "america/regina", "america/mexico_city", "chicago", "winnipeg", "regina", "cst", "cdt"),
+    ("eastern standard time", "us eastern standard time", "eastern daylight time", "america/new_york", "us/eastern", "america/detroit", "america/kentucky/louisville", "america/indiana/indianapolis", "america/toronto", "america/montreal", "new_york", "new york", "detroit", "louisville", "indianapolis", "est", "edt", "toronto", "montreal"),
+    ("atlantic standard time", "america/halifax", "halifax"),
+    ("newfoundland standard time", "america/st_johns", "st_johns"),
+    ("sa pacific standard time", "america/bogota", "america/lima", "bogota", "lima"),
+    ("pacific sa standard time", "america/santiago", "santiago"),
+    ("etc/utc", "coordinated universal time", "utc"),
+    ("greenwich standard time", "atlantic/reykjavik", "reykjavik"),
+    ("gmt standard time", "europe/london", "europe/dublin", "europe/lisbon", "london", "dublin", "lisbon", "bst"),
+    ("romance standard time", "europe/paris", "europe/madrid", "europe/brussels", "europe/copenhagen", "paris", "madrid", "brussels", "copenhagen"),
+    ("w. europe standard time", "europe/berlin", "europe/amsterdam", "europe/zurich", "europe/rome", "europe/stockholm", "europe/oslo", "europe/vienna", "europe/luxembourg", "berlin", "frankfurt", "amsterdam", "zurich", "rome", "stockholm", "oslo", "vienna", "luxembourg", "cet", "cest"),
+    ("central european standard time", "central europe standard time", "europe/warsaw", "europe/prague", "europe/budapest", "europe/bratislava", "europe/belgrade", "europe/zagreb", "warsaw", "prague", "budapest", "bratislava", "belgrade", "zagreb"),
+    ("gtb standard time", "europe/athens", "europe/bucharest", "athens", "bucharest"),
+    ("fle standard time", "europe/helsinki", "europe/sofia", "europe/tallinn", "europe/riga", "europe/vilnius", "europe/kyiv", "europe/kiev", "helsinki", "sofia", "tallinn", "riga", "vilnius", "kyiv", "kiev"),
+    ("turkey standard time", "europe/istanbul", "istanbul"),
+    ("egypt standard time", "africa/cairo", "cairo"),
+    ("e. africa standard time", "africa/nairobi", "nairobi"),
+    ("south africa standard time", "africa/johannesburg", "johannesburg"),
+    ("israel standard time", "asia/jerusalem", "jerusalem"),
+    ("arab standard time", "asia/riyadh", "riyadh"),
+    ("tokyo standard time", "asia/tokyo", "tokyo", "jst"),
+    ("korea standard time", "asia/seoul", "seoul", "kst"),
+    ("singapore standard time", "asia/singapore", "asia/kuala_lumpur", "asia/manila", "singapore", "kuala_lumpur", "manila", "sgt"),
+    ("taipei standard time", "asia/taipei", "taipei"),
+    ("china standard time", "asia/shanghai", "shanghai", "beijing"),
+    ("aus eastern standard time", "tasmania standard time", "australia/sydney", "australia/melbourne", "australia/hobart", "sydney", "melbourne", "hobart", "aest", "aedt"),
+    ("cen. australia standard time", "aus central standard time", "australia/adelaide", "australia/darwin", "adelaide", "darwin"),
+    ("e. australia standard time", "australia/brisbane", "brisbane"),
+    ("w. australia standard time", "australia/perth", "perth"),
+    ("new zealand standard time", "pacific/auckland", "auckland", "nzst", "nzdt"),
+    ("e. south america standard time", "america/sao_paulo", "sao_paulo"),
+    ("argentina standard time", "america/buenos_aires", "buenos_aires"),
+    ("india standard time", "asia/kolkata", "asia/calcutta", "kolkata", "calcutta", "ist"),
+    ("arabian standard time", "asia/dubai", "dubai"),
+    ("se asia standard time", "asia/bangkok", "asia/jakarta", "asia/ho_chi_minh", "bangkok", "jakarta", "ho_chi_minh"),
+)
+
+_SHORT_TZ_REMAP = {
+    "pacific": "pacific standard time",
+    "eastern": "eastern standard time",
+    "central": "central standard time",
+    "mountain": "mountain standard time",
+}
+
+
+def _tz_matches(observed: str, expected: str) -> bool:
+    obs = observed.strip().lower()
+    exp = expected.strip().lower()
+    if not exp:
+        return True
+    exp_norm = _SHORT_TZ_REMAP.get(exp, exp)
+    if exp_norm == obs:
+        return True
+    if "/" in exp_norm and exp_norm in obs:
+        return True
+
+    def _group_index(val: str) -> Optional[int]:
+        # Check most specific (longest) tokens first so "aus eastern standard time" wins over "eastern standard time"!
+        best_idx: Optional[int] = None
+        best_len = 0
+        for idx, group in enumerate(_TZ_ALIAS_GROUPS):
+            for tok in group:
+                if tok == val or (len(tok) >= 4 and tok in val):
+                    if len(tok) > best_len:
+                        best_len = len(tok)
+                        best_idx = idx
+        return best_idx
+
+    g_exp = _group_index(exp_norm)
+    g_obs = _group_index(obs)
+    if g_exp is not None and g_obs is not None:
+        return g_exp == g_obs
+    if "/" not in exp_norm and "/" not in obs and exp_norm in obs:
+        return True
+    return False
+
+
+def inspect_unix_firewall_guard(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only inspection of macOS pf anchor or Linux nftables ces_guard table (rootless-safe)."""
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        out: Dict[str, Any] = {
+            "available": True,
+            "platform": "darwin",
+            "pf_enabled": False,
+            "ces_anchor_active": False,
+            "requires_root": False,
+        }
+        try:
+            r1 = subprocess.run(["pfctl", "-s", "info"], capture_output=True, text=True, timeout=5)
+            comb1 = (r1.stdout + r1.stderr).lower()
+            if r1.returncode != 0 and ("permission denied" in comb1 or "operation not permitted" in comb1):
+                out["requires_root"] = True
+                out["kernel_verified"] = False
+                plist = Path("/Library/LaunchDaemons/com.claude-env-shield.pf.plist")
+                anchor_conf = Path("/etc/pf.anchors/com.claude-env-shield.main.conf")
+                daemon_loaded = False
+                try:
+                    lr = subprocess.run(
+                        ["launchctl", "print", "system/com.claude-env-shield.pf"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    daemon_loaded = lr.returncode == 0
+                except Exception:
+                    pass
+                if plist.is_file() and anchor_conf.is_file() and daemon_loaded:
+                    out["pf_enabled"] = True
+                    out["ces_anchor_active"] = True
+                    out["detected_via"] = "committed_launchdaemon"
+                else:
+                    out["persistence_files_present"] = bool(plist.is_file() and anchor_conf.is_file())
+                    out["available"] = False
+                return out
+            out["kernel_verified"] = True
+            out["pf_enabled"] = "status: enabled" in comb1
+            r2 = subprocess.run(
+                ["pfctl", "-a", "com.claude-env-shield", "-s", "rules"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            out["ces_anchor_active"] = r2.returncode == 0 and bool(r2.stdout.strip())
+        except Exception as exc:
+            out["available"] = False
+            out["error_type"] = type(exc).__name__
+        return out
+    if plat.startswith("linux"):
+        out = {
+            "available": True,
+            "platform": "linux",
+            "nft_ces_guard_active": False,
+            "requires_root": False,
+        }
+        try:
+            r = subprocess.run(["nft", "list", "table", "inet", "ces_guard"], capture_output=True, text=True, timeout=5)
+            comb = (r.stdout + r.stderr).lower()
+            if r.returncode != 0 and ("operation not permitted" in comb or "permission denied" in comb or "must be root" in comb):
+                out["requires_root"] = True
+                out["kernel_verified"] = False
+                try:
+                    sr = subprocess.run(
+                        ["systemctl", "is-active", "ces-nft-guard.service"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    if sr.returncode == 0 and sr.stdout.strip() == "active":
+                        out["nft_ces_guard_active"] = True
+                        out["detected_via"] = "systemd_service"
+                        return out
+                except Exception:
+                    pass
+                out["available"] = False
+                return out
+            out["kernel_verified"] = True
+            out["nft_ces_guard_active"] = r.returncode == 0 and "chain output" in r.stdout
+        except Exception as exc:
+            out["available"] = False
+            out["error_type"] = type(exc).__name__
+        return out
+    return {"available": False}
+
+
+def _run_ps(script: str, timeout: int = 12) -> str:
+    wrapped = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " + script
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", wrapped],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    return proc.stdout.strip()
+
+
+def inspect_windows_firewall_guard(
+    *,
+    ipv6_rule_name: str = "CES-Block-Public-IPv6-Direct",
+    status_file: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read-only inspection of Windows Fail-Closed Firewall rules & App-Direct daemon status."""
+    out: Dict[str, Any] = {"available": False}
+    if sys.platform != "win32":
+        return out
+    if status_file is None:
+        prog_data = Path(os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE") or "ProgramData")
+        status_file = prog_data / "ClaudeEnvShieldStatus" / "status.json"
+    try:
+        raw = _run_ps(
+            "$v6 = Get-NetFirewallRule -PolicyStore ActiveStore -Name '"
+            + ipv6_rule_name
+            + "' -ErrorAction SilentlyContinue; "
+            "$anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+            "  Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0; "
+            "$profs = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue); "
+            "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
+            "$res = [ordered]@{"
+            "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
+            "  ipv4_default_outbound_block = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0);"
+            "  ces_ipv4_physical_nobypass_active = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block');"
+            "}; $res | ConvertTo-Json -Compress"
+        )
+        if raw:
+            out.update(json.loads(raw))
+            out["available"] = True
+    except Exception as exc:
+        out["error_type"] = type(exc).__name__
+
+    if status_file.is_file():
+        try:
+            out["app_direct_daemon"] = json.loads(status_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            out["app_direct_daemon"] = {"state": "unreadable"}
+    return out
+
+
+def inspect_os_locale_and_timezone(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    """Collect OS display language, culture/locale, timezone, and home region (read-only)."""
+    plat = platform_name or sys.platform
+    info: Dict[str, Any] = {
+        "platform": plat,
+        "python_locale": list(locale.getlocale()),
+        "tz_name": list(time.tzname),
+    }
+
+    if plat == "win32":
+        try:
+            raw = _run_ps(
+                "$out = [ordered]@{"
+                "  timezone = (tzutil /g);"
+                "  culture = (Get-Culture).Name;"
+                "  system_locale = (Get-WinSystemLocale).Name;"
+                "  home_location = (Get-WinHomeLocation).HomeLocation;"
+                "  ui_languages = @((Get-ItemProperty 'HKCU:\\Control Panel\\Desktop' -ErrorAction SilentlyContinue).PreferredUILanguages);"
+                "  user_profile_languages = @((Get-ItemProperty 'HKCU:\\Control Panel\\International\\User Profile' -ErrorAction SilentlyContinue).Languages);"
+                "}; $out | ConvertTo-Json -Compress"
+            )
+            if raw:
+                info["windows"] = json.loads(raw)
+        except Exception as exc:
+            info["windows_error"] = type(exc).__name__
+    else:
+        info["env_lang"] = os.environ.get("LANG")
+        info["env_tz"] = os.environ.get("TZ")
+        # Read canonical IANA timezone from /etc/localtime symlink or /etc/timezone (fixes CET/JST/AEST false mismatches)
+        iana_tz = ""
+        try:
+            lt = Path("/etc/localtime")
+            if lt.is_symlink():
+                target = str(os.readlink(lt)).replace("\\", "/")
+                if "/zoneinfo/" in target:
+                    iana_tz = target.split("/zoneinfo/", 1)[1]
+        except OSError:
+            pass
+        if not iana_tz:
+            try:
+                etc_tz = Path("/etc/timezone")
+                if etc_tz.is_file():
+                    iana_tz = etc_tz.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+        if not iana_tz and plat.startswith("linux"):
+            try:
+                p_td = subprocess.run(
+                    ["timedatectl", "show", "-p", "Timezone", "--value"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                if p_td.returncode == 0 and p_td.stdout.strip():
+                    iana_tz = p_td.stdout.strip()
+            except Exception:
+                pass
+        if iana_tz:
+            info["unix_iana_timezone"] = iana_tz
+        if plat == "darwin":
+            try:
+                p = subprocess.run(["systemsetup", "-gettimezone"], capture_output=True, text=True, timeout=5)
+                if p.returncode == 0 and "time zone:" in p.stdout.lower() and "administrator" not in p.stdout.lower():
+                    info["macos_timezone"] = p.stdout.split(":", 1)[1].strip()
+            except Exception:
+                pass
+    return info
+
+
+def inspect_browsers(
+    *,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    target_browser_slot: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only inspection of Chrome, optional CES isolated slot, and Firefox language & WebRTC settings."""
+    paths = platform_paths(home=home, platform_name=platform_name)
+    chrome_summary: Dict[str, Any] = {"found": False, "app_locale": None, "profiles": []}
+
+    for root in paths["chrome_roots"]:
+        if not root.is_dir():
+            continue
+        chrome_summary["found"] = True
+        local_state = root / "Local State"
+        if local_state.is_file():
+            try:
+                ls = json.loads(local_state.read_text(encoding="utf-8"))
+                chrome_summary["app_locale"] = (ls.get("intl") or {}).get("app_locale")
+                chrome_summary["variations_country"] = ls.get("variations_country")
+            except Exception:
+                pass
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir() or (sub.name != "Default" and not sub.name.startswith("Profile ")):
+                continue
+            pref_file = sub / "Preferences"
+            if not pref_file.is_file():
+                continue
+            try:
+                prefs = json.loads(pref_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            intl = prefs.get("intl") or {}
+            accept_lang = str(intl.get("accept_languages") or "")
+            selected_lang = str(intl.get("selected_languages") or "")
+            chrome_summary["profiles"].append(
+                {
+                    "profile": sub.name,
+                    "accept_languages": accept_lang or "(default)",
+                    "selected_languages": selected_lang,
+                    "has_zh": ("zh" in accept_lang.lower()) or ("zh" in selected_lang.lower()),
+                }
+            )
+
+    firefox_summary: Dict[str, Any] = {"found": False, "profiles": []}
+    for root in paths["firefox_roots"]:
+        if not root.is_dir():
+            continue
+        firefox_summary["found"] = True
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir():
+                continue
+            proxy_only_hits: List[str] = []
+            for fname in ("user.js", "prefs.js"):
+                fpath = sub / fname
+                if not fpath.is_file():
+                    continue
+                try:
+                    txt = fpath.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "media.peerconnection.ice.proxy_only" in txt and "true" in txt:
+                    proxy_only_hits.append(fname)
+            firefox_summary["profiles"].append(
+                {
+                    "profile": sub.name,
+                    "webrtc_proxy_only_true_in": proxy_only_hits,
+                }
+            )
+
+    slot_summary: Optional[Dict[str, Any]] = None
+    if target_browser_slot:
+        slot_dir = default_browser_profiles_dir(home) / target_browser_slot.strip()
+        pref_f = slot_dir / "Default" / "Preferences"
+        slot_summary = {"slot": target_browser_slot, "exists": slot_dir.is_dir(), "has_zh": False}
+        if pref_f.is_file():
+            try:
+                sp = json.loads(pref_f.read_text(encoding="utf-8-sig"))
+                intl = sp.get("intl") or {}
+                al = str(intl.get("accept_languages") or "")
+                sl = str(intl.get("selected_languages") or "")
+                slot_summary["accept_languages"] = al or "(default)"
+                slot_summary["has_zh"] = ("zh" in al.lower()) or ("zh" in sl.lower())
+            except Exception:
+                pass
+
+    return {"chrome": chrome_summary, "firefox": firefox_summary, "target_slot": slot_summary}
+
+
+def compute_health_score(deductions: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute a deterministic 0-100 health score and A-F grade from itemized deductions."""
+    total_penalty = sum(int(d.get("points", 0)) for d in deductions)
+    score = max(0, min(100, 100 - total_penalty))
+    if score >= 90:
+        grade = "A"
+    elif score >= 80:
+        grade = "B"
+    elif score >= 65:
+        grade = "C"
+    elif score >= 50:
+        grade = "D"
+    else:
+        grade = "F"
+    return {
+        "score": score,
+        "grade": grade,
+        "deduction_count": len(deductions),
+        "deductions": deductions,
+    }
+
+
+def run_doctor(
+    *,
+    expected_lang: str = "",
+    expected_tz_substring: str = "",
+    clash_dir: Optional[Path] = None,
+    residential_group: str = "auto",
+    expected_listener_port: Optional[int] = None,
+    target_browser_slot: Optional[str] = None,
+    run_probes: bool = False,
+    proxy_url: str = "auto",
+    proxy_mode: str = "auto",
+    skip_clash: bool = False,
+    skip_firewall: bool = False,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+    check_residues: bool = True,
+    ledger_path: Optional[Path] = None,
+    probe_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run a full read-only environment health, alignment, and 0-100 scoring check.
+
+    Globally generalized (`v0.9.0`): auto-discovers proxy client/topology/port when set to
+    'auto', skips Clash drift cleanly for non-Clash users, and never hardcodes US-Pacific.
+    """
+    from .discovery import discover_proxy_installation, infer_clash_topology
+    from .clash_client import load_yaml_file
+
+    plat = platform_name or sys.platform
+    os_info = inspect_os_locale_and_timezone(platform_name=plat)
+    browsers = inspect_browsers(home=home, platform_name=plat, target_browser_slot=target_browser_slot)
+    privacy = audit_privacy_flags(home=home)
+    cli_info = inspect_claude_cli()
+
+    disc = discover_proxy_installation(home=home, platform_name=plat, clash_dir=clash_dir)
+    eff_mode = disc["proxy_mode"] if proxy_mode == "auto" else proxy_mode
+
+    topo: Dict[str, Any] = {}
+    rt_yaml_path = Path(disc["runtime_yaml"]) if disc.get("runtime_yaml") else None
+    st_yaml_path = Path(disc["startup_yaml"]) if disc.get("startup_yaml") else None
+    if rt_yaml_path and rt_yaml_path.is_file():
+        try:
+            topo = infer_clash_topology(load_yaml_file(rt_yaml_path))
+        except Exception:
+            topo = {}
+
+    eff_res_group = (
+        topo.get("residential_group") or "Residential-Exit"
+        if not residential_group or residential_group == "auto"
+        else residential_group
+    )
+    eff_lport = expected_listener_port if expected_listener_port is not None else topo.get("listener_port")
+    if proxy_url == "auto":
+        if disc.get("proxy_url"):
+            eff_proxy_url = disc["proxy_url"]
+        elif eff_lport is not None:
+            lscheme = topo.get("listener_scheme") or "http"
+            eff_proxy_url = f"{lscheme}://127.0.0.1:{eff_lport}"
+        elif topo.get("mixed_port"):
+            mscheme = topo.get("mixed_scheme") or "http"
+            eff_proxy_url = f"{mscheme}://127.0.0.1:{topo['mixed_port']}"
+        elif eff_mode == "vpn":
+            eff_proxy_url = "direct"
+        elif eff_mode == "none":
+            eff_proxy_url = ""
+        else:
+            eff_proxy_url = "http://127.0.0.1:7898"
+    else:
+        eff_proxy_url = proxy_url
+
+    clash_info: Dict[str, Any]
+    if skip_clash or eff_mode in ("external-proxy", "vpn", "none"):
+        clash_info = {
+            "skipped": True,
+            "proxy_mode": eff_mode,
+            "runtime_yaml_exists": bool(rt_yaml_path and rt_yaml_path.is_file()),
+            "drift_findings": [],
+        }
+    else:
+        resolved_clash_dir = clash_dir or (Path(disc["clash_dir"]) if disc.get("clash_dir") else default_clash_verge_dir(home=home, platform_name=plat))
+        rt_target = rt_yaml_path or (resolved_clash_dir / "clash-verge.yaml")
+        st_target = st_yaml_path or (resolved_clash_dir / "config.yaml")
+        clash_info = inspect_clash_runtime_state(
+            runtime_yaml=rt_target,
+            startup_yaml=st_target if st_target != rt_target else None,
+            residential_group=eff_res_group,
+            expected_listener_port=eff_lport,
+        )
+
+    eff_lang = "" if expected_lang.strip().lower() == "auto" else expected_lang.strip()
+    eff_tz = "" if expected_tz_substring.strip().lower() == "auto" else expected_tz_substring.strip()
+
+    findings: List[str] = []
+    deductions: List[Dict[str, Any]] = []
+
+    def penalize(code: str, points: int, summary: str, fix_hint: str) -> None:
+        findings.append(code)
+        deductions.append({"code": code, "points": points, "summary": summary, "fix_hint": fix_hint})
+
+    os_tz_combined = ""
+    win = os_info.get("windows")
+    if isinstance(win, dict):
+        os_tz_combined = str(win.get("timezone", ""))
+        if eff_tz and not _tz_matches(os_tz_combined, eff_tz):
+            penalize(
+                "os_timezone_mismatch",
+                12,
+                f"OS timezone ({win.get('timezone')}) does not match expected '{eff_tz}'.",
+                f"Run `ces align --tz \"{eff_tz}\" --apply` in Admin PowerShell.",
+            )
+        if eff_lang and str(win.get("culture", "")).lower() != eff_lang.lower():
+            penalize(
+                "os_culture_mismatch",
+                10,
+                f"OS regional format ({win.get('culture')}) does not match '{eff_lang}'.",
+                f"Update Windows Regional Format & Display Language to {eff_lang} and sign out/in.",
+            )
+        if eff_lang and not eff_lang.lower().startswith("zh"):
+            sys_loc = str(win.get("system_locale") or "").lower()
+            ui_langs = [str(x).lower() for x in (win.get("ui_languages") or []) if x]
+            if "zh" in sys_loc or any("zh" in u for u in ui_langs):
+                penalize(
+                    "os_ui_or_system_locale_mismatch",
+                    8,
+                    f"Windows SystemLocale ({win.get('system_locale')}) or UI languages conflict with target '{eff_lang}'.",
+                    f"Align Windows Display Language and System Locale to {eff_lang} (or isolate inside a locale-aligned VM).",
+                )
+    else:
+        # Use ONLY true OS-level timezone (NEVER mix process TZ env var, which native macOS Chrome ignores!)
+        unix_os_tz = " ".join(
+            str(x)
+            for x in [
+                os_info.get("macos_timezone") or "",
+                os_info.get("unix_iana_timezone") or "",
+            ]
+            if x
+        )
+        if not unix_os_tz:
+            unix_os_tz = " ".join(str(x) for x in (os_info.get("tz_name") or []) if x)
+        os_tz_combined = unix_os_tz
+        if eff_tz and unix_os_tz and not _tz_matches(unix_os_tz, eff_tz):
+            penalize(
+                "os_timezone_mismatch",
+                12,
+                f"OS timezone ({unix_os_tz}) does not match expected '{eff_tz}'.",
+                f"Run `ces align --tz \"{eff_tz}\"` to view the OS timezone alignment command.",
+            )
+
+    zh_chrome = [p["profile"] for p in browsers["chrome"]["profiles"] if p.get("has_zh")]
+    if zh_chrome and (not eff_lang or not eff_lang.lower().startswith("zh")):
+        penalize(
+            "chrome_profiles_with_zh_language",
+            6,
+            f"{len(zh_chrome)} Chrome profile(s) include Chinese in Accept-Language.",
+            "Align browser languages or launch an isolated slot with `ces browser launch --slot <name>`.",
+        )
+    tslot = browsers.get("target_slot")
+    if isinstance(tslot, dict) and tslot.get("has_zh") and (not eff_lang or not eff_lang.lower().startswith("zh")):
+        target_lang_hint = eff_lang or "en-US"
+        penalize(
+            "target_browser_slot_has_zh_language",
+            15,
+            f"Target isolated browser slot '{tslot.get('slot')}' contains conflicting language prefs.",
+            f"Re-run `ces browser launch --slot <name> --lang {target_lang_hint}` or recreate the slot.",
+        )
+
+    ff_proxy_only = [
+        p["profile"] for p in browsers["firefox"]["profiles"] if p.get("webrtc_proxy_only_true_in")
+    ]
+    if ff_proxy_only:
+        penalize(
+            "firefox_webrtc_proxy_only_enabled",
+            10,
+            "Firefox sets media.peerconnection.ice.proxy_only=true (suppresses WebRTC instead of routing UDP).",
+            "Remove proxy_only=true and route UDP through your proxy TUN (`tun.auto-route: true`).",
+        )
+
+    if not privacy.get("all_enabled"):
+        penalize(
+            "telemetry_opt_out_incomplete",
+            5,
+            f"Missing official Claude Code privacy flags: {', '.join(privacy.get('missing_flags', []))}.",
+            "Run `ces privacy apply` to write opt-out flags into ~/.claude/settings.json.",
+        )
+
+    for drift in clash_info.get("drift_findings", []):
+        pts = 20 if ("direct_fallback" in drift or "tun_disabled" in drift or "mode_not_rule" in drift) else 12
+        penalize(
+            f"clash:{drift}",
+            pts,
+            f"Clash runtime configuration drift detected: {drift}.",
+            "Re-synthesize/reload your Clash/Mihomo config (e.g. `ces clash-harden --apply`) and verify with `ces doctor`.",
+        )
+
+    fw_guard: Optional[Dict[str, Any]] = {"skipped": True} if skip_firewall else None
+    if home is None and not skip_firewall:
+        if plat == "win32":
+            fw_guard = inspect_windows_firewall_guard()
+        else:
+            fw_guard = inspect_unix_firewall_guard(platform_name=plat)
+    if isinstance(fw_guard, dict) and fw_guard.get("available"):
+        if plat == "win32":
+            if not fw_guard.get("ipv6_block_active"):
+                penalize(
+                    "firewall_ipv6_block_inactive",
+                    20,
+                    "Windows Firewall public IPv6 outbound block rule is inactive.",
+                    "Run `scripts/windows/ipv6-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01` (or `replicate-protection.ps1`).",
+                )
+            if not fw_guard.get("ipv4_default_outbound_block"):
+                penalize(
+                    "firewall_ipv4_default_outbound_not_block",
+                    20,
+                    "Windows Firewall DefaultOutboundAction is NOT set to Block across all profiles.",
+                    "Run `scripts/windows/replicate-protection.ps1` in Administrator PowerShell.",
+                )
+            if not fw_guard.get("ces_ipv4_physical_nobypass_active"):
+                penalize(
+                    "firewall_ipv4_physical_nobypass_inactive",
+                    10,
+                    "Explicit CES-IPv4-Physical-NoBypass firewall rule is not active on non-TUN NICs.",
+                    "Run `scripts/windows/ipv4-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01` (or `replicate-protection.ps1`).",
+                )
+        elif plat == "darwin":
+            if not (fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active")):
+                penalize(
+                    "firewall_macos_pf_inactive",
+                    20,
+                    "macOS pf fail-closed anchor `com.claude-env-shield` is not active.",
+                    "Run `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>`.",
+                )
+        elif plat.startswith("linux"):
+            if not fw_guard.get("nft_ces_guard_active"):
+                penalize(
+                    "firewall_linux_nft_inactive",
+                    20,
+                    "Linux nftables table `inet ces_guard` is not active.",
+                    "Run `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>`.",
+                )
+    elif not skip_firewall and isinstance(fw_guard, dict) and fw_guard.get("requires_root") and not fw_guard.get("available"):
+        penalize(
+            "firewall_unix_unverified_or_not_installed",
+            15,
+            f"Could not verify active {plat} kill-switch firewall without root and no committed guard service is loaded.",
+            (
+                "Run `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>` & `commit` (or run check with sudo / --skip-firewall)."
+                if plat == "darwin"
+                else "Run `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>` & `commit` (or run check with sudo / --skip-firewall)."
+            ),
+        )
+
+    residue_summary: Optional[Dict[str, Any]] = None
+    if check_residues:
+        res_aud = audit_environment(
+            scopes=["identity", "telemetry", "sessions"],
+            home=home,
+            platform_name=plat,
+            check_processes=False,
+        )
+        actionable_res = [f for f in res_aud.findings if f.action != "manual-review"]
+        residue_summary = {
+            "actionable_count": len(actionable_res),
+            "scopes_with_residue": sorted({f.scope for f in actionable_res}),
+        }
+        if actionable_res:
+            penalize(
+                "local_claude_residue_present",
+                15,
+                f"{len(actionable_res)} actionable local Claude residue item(s) remain on disk ({', '.join(residue_summary['scopes_with_residue'])}).",
+                "Close Claude & run `ces reset-wizard --apply` (or `ces clean --scopes identity,telemetry,sessions,proxy-logs --apply`).",
+            )
+
+    report: Dict[str, Any] = {
+        "proxy_mode": eff_mode,
+        "proxy_url": eff_proxy_url,
+        "os": os_info,
+        "browsers": browsers,
+        "privacy": privacy,
+        "claude_cli": cli_info,
+        "clash": clash_info,
+        "firewall_guard": fw_guard,
+        "local_residues": residue_summary,
+        "notes": [
+            "Webmail/account UIs (such as Outlook or Google Account) store their own cloud display language "
+            "independent of browser Accept-Language. Verify cloud account language if a logged-in page still shows another language."
+        ],
+        "findings": findings,
+    }
+
+    if run_probes or probe_override is not None:
+        should_check_direct_v4 = eff_mode in ("clash-verge", "mihomo") and not skip_firewall
+        probe_res = (
+            probe_override
+            if probe_override is not None
+            else run_network_probes(
+                proxy_url=eff_proxy_url,
+                proxy_mode=eff_mode,
+                skip_clash=skip_clash,
+                check_direct_ipv4=should_check_direct_v4,
+            )
+        )
+        report["network_probes"] = probe_res
+        http_probe = probe_res.get("http_proxy_probe") or {}
+        http_ok = bool(http_probe.get("ok"))
+        if not http_ok:
+            penalize(
+                "http_proxy_probe_failed",
+                25,
+                f"Configured proxy/egress ({eff_proxy_url}) failed egress verification.",
+                "Verify your proxy listener / VPN connectivity and upstream exit.",
+            )
+        else:
+            egress_hash = http_probe.get("egress_hash")
+            subnet24_hash = http_probe.get("egress_subnet24_hash")
+            bl_check = check_ban_ledger_collisions(
+                egress_hash=egress_hash,
+                egress_subnet24_hash=subnet24_hash,
+                browser_slot=target_browser_slot,
+                home=home,
+                ledger_path=ledger_path,
+            )
+            report["ban_ledger_check"] = bl_check
+            for col in (bl_check.get("collisions") or []) + (bl_check.get("warnings") or []):
+                if col["kind"] == "banned_egress_ip_reused":
+                    penalize(
+                        "banned_egress_ip_reused",
+                        50,
+                        col["detail"],
+                        "STOP immediately and rotate to a BRAND-NEW clean static residential exit IP.",
+                    )
+                elif col["kind"] == "banned_egress_subnet24_reused":
+                    penalize(
+                        "banned_egress_subnet24_reused",
+                        20,
+                        col["detail"],
+                        "Prefer a residential IP from a different /24 subnet than previously banned accounts.",
+                    )
+                elif col["kind"] == "active_slot_egress_ip_collision":
+                    penalize(
+                        "active_slot_egress_ip_collision",
+                        35,
+                        col["detail"],
+                        "Assign a separate dedicated static residential IP per active account slot.",
+                    )
+            if probe_res.get("webrtc_udp_ip_mismatch_leak"):
+                penalize(
+                    "webrtc_udp_ip_mismatch_leak",
+                    30,
+                    "CRITICAL: WebRTC/STUN UDP returned a DIFFERENT public IP than HTTP proxy (real IP leak!).",
+                    "Fix TUN auto-route and firewall non-TUN block rules (or enable --force-webrtc-proxy-policy for non-TUN proxy).",
+                )
+            elif probe_res.get("stun_udp_probes") is not None and not probe_res.get("webrtc_udp_matches_proxy"):
+                penalize(
+                    "webrtc_stun_unreachable",
+                    10,
+                    "WebRTC/STUN UDP probes did not return a matching IP (residential SOCKS5 may be TCP-only or UDP blocked).",
+                    "Verify residential SOCKS5 UDP relay or confirm non-TUN UDP block is active.",
+                )
+        if probe_res.get("direct_ipv6_probe", {}).get("direct_ipv6_reached"):
+            v6_hint = (
+                "Apply `scripts/windows/ipv6-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01`."
+                if plat == "win32"
+                else (
+                    "Apply `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>`."
+                    if plat == "darwin"
+                    else "Apply `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>`."
+                )
+            )
+            penalize(
+                "direct_public_ipv6_leak_detected",
+                25,
+                "Direct public IPv6 egress succeeded outside proxy.",
+                v6_hint,
+            )
+        meta = probe_res.get("egress_metadata") or {}
+        if meta.get("ok"):
+            meta_hash = meta.get("egress_hash")
+            http_hash = http_probe.get("egress_hash")
+            if meta_hash and http_hash and meta_hash != http_hash:
+                penalize(
+                    "egress_metadata_ip_mismatch",
+                    15,
+                    "Metadata lookup returned a different exit IP hash than the primary HTTP proxy probe (split-egress routing!).",
+                    "Ensure ipwho.is, ipapi.co, and ipify.org all route through the same residential exit group.",
+                )
+            cc = str(meta.get("country_code") or "").strip().upper()
+            if cc in UNSUPPORTED_COUNTRY_CODES:
+                penalize(
+                    "egress_unsupported_country_or_region",
+                    30,
+                    f"Current exit IP geolocates to unsupported region '{cc}'.",
+                    "Switch your proxy/VPN to a clean residential IP in a supported region.",
+                )
+            iana_tz = str(meta.get("iana_timezone") or "").strip()
+            if iana_tz and os_tz_combined and not _tz_matches(os_tz_combined, iana_tz):
+                penalize(
+                    "os_vs_egress_timezone_mismatch",
+                    15,
+                    f"OS timezone ({os_tz_combined}) does not align with exit IP timezone ({iana_tz}).",
+                    f"Run `ces align --tz {iana_tz} --apply` to align OS timezone with your exit IP.",
+                )
+            if meta.get("network_type") == "datacenter_suspected":
+                penalize(
+                    "datacenter_asn_suspected",
+                    15,
+                    f"Egress ASN organization ({meta.get('asn_org')}) resembles a datacenter/cloud/VPN range.",
+                    "Consider a dedicated static residential ISP exit for lower risk scoring.",
+                )
+        elif "egress_metadata" in probe_res and not meta.get("skipped"):
+            penalize(
+                "egress_metadata_unavailable",
+                8,
+                "Could not verify exit country, ASN, or timezone (all metadata providers failed or timed out).",
+                "Check proxy connectivity and re-run `ces probe` before creating a new account.",
+            )
+
+        anth_eps = probe_res.get("anthropic_endpoints")
+        anth_rows = list(anth_eps.values()) if isinstance(anth_eps, dict) else (anth_eps if isinstance(anth_eps, list) else [])
+        blocked_anth = [
+            str(ep.get("url") or "anthropic")
+            for ep in anth_rows
+            if isinstance(ep, dict) and ep.get("blocked")
+        ]
+        if blocked_anth:
+            penalize(
+                "anthropic_edge_blocked",
+                25,
+                f"Anthropic edge returned HTTP 403/451 block on current exit IP ({', '.join(blocked_anth)}).",
+                "Your current exit IP is likely challenged or blocked by Cloudflare/Anthropic; rotate to a clean residential IP.",
+            )
+        elif anth_rows and any(isinstance(ep, dict) and not ep.get("reachable") for ep in anth_rows):
+            unreachable = [
+                str(ep.get("url") or "anthropic")
+                for ep in anth_rows
+                if isinstance(ep, dict) and not ep.get("reachable")
+            ]
+            penalize(
+                "anthropic_endpoints_unreachable",
+                20,
+                f"Anthropic endpoint(s) unreachable through current proxy/egress ({', '.join(unreachable)}).",
+                "Verify your proxy exit connectivity and upstream node stability before creating or logging into an account.",
+            )
+
+        dns_leak = probe_res.get("dns_leak_probe") or {}
+        if dns_leak.get("direct_udp53_reached"):
+            penalize(
+                "direct_udp_dns_leak_detected",
+                20,
+                "Direct outbound UDP/53 DNS query reached a public resolver outside TUN/proxy.",
+                "Enable Clash TUN dns-hijack and apply OS firewall kill-switch rules.",
+            )
+        elif (
+            eff_mode in ("clash-verge", "mihomo")
+            and not skip_clash
+            and dns_leak.get("os_dns_resolved_real_ip")
+            and not dns_leak.get("clash_fake_ip_detected")
+        ):
+            penalize(
+                "clash_os_dns_not_using_fake_ip",
+                15,
+                "OS DNS resolved claude.ai to a real IP instead of Clash fake-ip (198.18.0.0/15); local ISP/router DNS may be leaking.",
+                "Ensure Clash TUN dns-hijack is active and OS DNS is not bypassing Clash.",
+            )
+
+        quic_probe = probe_res.get("quic_udp443_probe") or {}
+        if quic_probe.get("quic_udp443_reached"):
+            penalize(
+                "quic_udp443_bypass_detected",
+                15,
+                "Outbound UDP/443 (QUIC/HTTP3) handshake succeeded; ensure UDP/443 is rejected so browsers use proxied TCP.",
+                "Re-run `ces clash-harden --apply` to enforce AND,((NETWORK,UDP),(DST-PORT,443)),REJECT.",
+            )
+
+        direct_v4 = probe_res.get("direct_ipv4_probe") or {}
+        if direct_v4.get("direct_ipv4_bypass_detected"):
+            penalize(
+                "direct_ipv4_bypass_detected",
+                25,
+                "Non-proxied direct IPv4 HTTP request succeeded with a DIFFERENT IP than your configured proxy.",
+                "Apply fail-closed OS firewall kill-switch (ipv4-guard.ps1 / pf-guard.sh / nft-guard.sh).",
+            )
+
+    report["health"] = compute_health_score(deductions)
+    report["overall_ok"] = len(findings) == 0
+    return redact_structure(report)
