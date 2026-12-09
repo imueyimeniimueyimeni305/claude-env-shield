@@ -33,6 +33,64 @@ from .redaction import is_public_ipv4
 # Ports that App-Direct MUST NEVER allow directly on the physical NIC (prevents DNS leaks)
 FORBIDDEN_APP_DIRECT_PORTS = frozenset({53, 853})
 
+# Non-DNS UDP port ranges permitted on verified /32 App-Direct relay IPs (strictly excludes 53 & 853)
+UDP_NON_DNS_PORT_RANGES: Tuple[str, ...] = ("1-52", "54-852", "854-65535")
+
+# Browsers, embedded webviews, Claude binaries, and generic shells/runtimes MUST NEVER be
+# added to App-Direct (would bypass residential proxy / fail-closed isolation!).
+FORBIDDEN_APP_DIRECT_BINARIES = frozenset(
+    {
+        # Browsers & embedded webviews
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "chromium.exe",
+        "iexplore.exe",
+        "safari.exe",
+        "msedgewebview2.exe",
+        "webview2.exe",
+        "wechatappex.exe",
+        "qqbrowser.exe",
+        "360chrome.exe",
+        "360se.exe",
+        "sogouexplorer.exe",
+        "quark.exe",
+        "ucbrowser.exe",
+        # Claude Desktop & CLI
+        "claude.exe",
+        "claude-code.exe",
+        "claude",
+        # Generic runtimes, shells, and CLI HTTP clients
+        "node.exe",
+        "bun.exe",
+        "deno.exe",
+        "python.exe",
+        "pythonw.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "wt.exe",
+        "wsl.exe",
+        "bash.exe",
+        "ssh.exe",
+        "curl.exe",
+        "wget.exe",
+    }
+)
+
+
+def is_forbidden_app_direct_binary(name_or_path: str) -> bool:
+    """Return True if a binary name or full path belongs to a browser, Claude, or generic runtime."""
+    raw = str(name_or_path or "").strip()
+    if not raw:
+        return True
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base in FORBIDDEN_APP_DIRECT_BINARIES
+
 # Public & domestic DoH/HTTPDNS resolvers that MUST NOT be punched through physical-NIC block rules
 # (constructed structurally via integer octets to keep sanitization strictly clean).
 _PUBLIC_DNS_OCTETS = (
@@ -208,8 +266,10 @@ def validate_candidate_tuple(
     allowed_process_names: Iterable[str],
     forbid_public_dns: bool = True,
 ) -> Optional[DirectTuple]:
-    """Validate a candidate endpoint tuple; rejects private/fake-IP/DNS-ports/Cloudflare CDN edges."""
-    allowed = {n.lower() for n in allowed_process_names}
+    """Validate a candidate endpoint tuple; rejects browsers, private/fake-IP, DNS ports, and Cloudflare CDN edges."""
+    if is_forbidden_app_direct_binary(process_name):
+        return None
+    allowed = {n.lower() for n in allowed_process_names if not is_forbidden_app_direct_binary(n)}
     if process_name.lower() not in allowed:
         return None
     if not is_public_ipv4(address):

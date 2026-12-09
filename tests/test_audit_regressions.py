@@ -125,9 +125,11 @@ def test_clash_patcher_handles_const_main_strips_direct_and_adds_listener() -> N
     res_grp = next(g for g in out["proxy-groups"] if g["name"] == "Residential-Exit")
     assert res_grp["proxies"] == ["Res-1"]
     assert any(l["port"] == 7898 and l["proxy"] == "Residential-Exit" for l in out["listeners"])
-    assert out["rules"][0] == "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+    assert "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT" in out["rules"]
+    assert "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" in out["rules"]
     assert r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT" in out["rules"]
     assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT")
+    assert out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT") < out["rules"].index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
     assert "GEOIP,CN,Residential-Exit" in out["rules"]
 
 

@@ -27,13 +27,14 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import yaml
 
-from .app_direct import AppDirectPolicy
+from .app_direct import AppDirectPolicy, is_forbidden_app_direct_binary
 from .backup import BackupTransaction, atomic_write_text, restore_from_manifest
 from .clash_client import ClashClient, default_clash_verge_dir, load_yaml_file
 from .guard_config import (
     QUIC_8443_REJECT_RULE,
     QUIC_REJECT_RULE,
     RESIDENTIAL_PINNED_DOMAINS,
+    build_pinned_domain_quic_reject_rules,
     harden_clash_config,
 )
 
@@ -124,10 +125,14 @@ def build_hardening_js_block(
     AI/Cloudflare/Stripe/OAuth/STUN pinning ABOVE App-Direct PROCESS-PATH rules, circular-safe DoH,
     strict-route & sniffer."""
     mgmt_cidrs = sorted({f"{ipaddress.IPv4Address(str(ip).strip())}/32" for ip in management_ips})
-    app_rules = [f"PROCESS-PATH,{p},DIRECT" for p in app_direct_paths if str(p).strip()]
-    pinned_top_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE] + [
-        f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS
+    app_rules = [
+        f"PROCESS-PATH,{str(p).strip()},DIRECT"
+        for p in app_direct_paths
+        if str(p).strip() and not is_forbidden_app_direct_binary(str(p).strip())
     ]
+    pinned_quic_rules = build_pinned_domain_quic_reject_rules()
+    pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
+    global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
     lport_js = str(int(listener_port)) if listener_port is not None else "null"
     hosts_map: Dict[str, Any] = {}
     if resolved_first_hop_hosts:
@@ -170,7 +175,9 @@ def build_hardening_js_block(
         f"    const RES_GROUP = {json.dumps(residential_group, ensure_ascii=False)};\n"
         f"    const UPSTREAM_GROUP = {json.dumps(upstream_group, ensure_ascii=False)};\n"
         f"    const MGMT_EXCLUDES = {json.dumps(mgmt_cidrs)};\n"
-        f"    const PINNED_TOP = {json.dumps(pinned_top_rules, ensure_ascii=False)};\n"
+        f"    const PINNED_QUIC_REJECT = {json.dumps(pinned_quic_rules, ensure_ascii=False)};\n"
+        f"    const PINNED_DOMAINS = {json.dumps(pinned_domain_rules, ensure_ascii=False)};\n"
+        f"    const GLOBAL_QUIC_REJECT = {json.dumps(global_quic_rules, ensure_ascii=False)};\n"
         f"    const APP_DIRECT_RULES = {json.dumps(app_rules, ensure_ascii=False)};\n"
         f"    const LISTENER_PORT = {lport_js};\n"
         f"    const FIRST_HOP_HOSTS = {json.dumps(hosts_map, ensure_ascii=False)};\n"
@@ -245,10 +252,12 @@ def build_hardening_js_block(
         "      });\n"
         "    }\n"
         "    const existingRules = Array.isArray(out.rules) ? out.rules : [];\n"
-        "    const managedSet = new Set([...PINNED_TOP, ...APP_DIRECT_RULES]);\n"
+        "    const managedSet = new Set([...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...GLOBAL_QUIC_REJECT, ...APP_DIRECT_RULES]);\n"
         "    const filteredExisting = existingRules.filter((r) => !managedSet.has(String(r).trim()));\n"
         "    const rewritten = __cesRewriteRules(filteredExisting);\n"
-        "    out.rules = [...PINNED_TOP, ...APP_DIRECT_RULES, ...rewritten];\n"
+        "    out.rules = APP_DIRECT_RULES.length > 0\n"
+        "      ? [...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...APP_DIRECT_RULES, ...GLOBAL_QUIC_REJECT, ...rewritten]\n"
+        "      : [...GLOBAL_QUIC_REJECT, ...PINNED_DOMAINS, ...rewritten];\n"
         "    if (out['sub-rules'] && typeof out['sub-rules'] === 'object') {\n"
         "      for (const k of Object.keys(out['sub-rules'])) {\n"
         "        if (Array.isArray(out['sub-rules'][k])) out['sub-rules'][k] = __cesRewriteRules(out['sub-rules'][k]);\n"
@@ -531,8 +540,7 @@ def hot_harden_clash_verge(
                     "Restart the Clash Verge GUI once so in-memory GUI state stays in sync with profiles.yaml."
                 ]
 
-        # 2. Harden config.yaml & clash-verge.yaml (keeping QUIC REJECT & pinned domains ABOVE PROCESS-PATH!)
-        app_direct_rules = [f"PROCESS-PATH,{p},DIRECT" for p in app_paths]
+        # 2. Harden config.yaml & clash-verge.yaml (5-layer precedence: Pinned-QUIC -> Pinned-Domains -> App-Direct -> Global-QUIC -> Rest)
         for key in ("config_yaml", "runtime_yaml"):
             raw_yp = discovered.get(key)
             if not raw_yp:
@@ -544,16 +552,12 @@ def hot_harden_clash_verge(
                 residential_group=residential_group,
                 upstream_group=upstream_group,
                 management_ips=mgmt_list,
+                app_direct_paths=app_paths,
                 enable_auto_route=enable_auto_route,
                 preserve_process_direct_rules=True,
                 listener_port=listener_port,
                 resolved_first_hop_hosts=resolved_hosts_map or None,
             )
-            if "rules" in hardened and app_direct_rules:
-                pinned_count = 2 + len(RESIDENTIAL_PINNED_DOMAINS)
-                top = hardened["rules"][:pinned_count]
-                rest = [r for r in hardened["rules"][pinned_count:] if r not in app_direct_rules]
-                hardened["rules"] = top + app_direct_rules + rest
             tx.snapshot_copy(yp, scope="clash-harden", note=f"Pre-harden {yp.name}")
             atomic_write_text(yp, yaml.safe_dump(hardened, allow_unicode=True, sort_keys=False))
             modified.append(str(yp))

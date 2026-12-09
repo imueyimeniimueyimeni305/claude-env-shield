@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.1.0."""
+"""Command-line interface for claude-env-shield v1.2.2."""
 
 from __future__ import annotations
 
@@ -18,7 +18,9 @@ from .app_direct import (
 )
 from .app_direct_learner import (
     APP_DIRECT_PRESETS,
+    APP_DIRECT_PRESET_ALIASES,
     init_app_direct_policy,
+    resolve_preset_process_names,
     run_learning_cycle,
     run_learning_daemon,
 )
@@ -53,7 +55,13 @@ from .redaction import redact_structure
 from .sessions import list_sessions, prune_sessions
 from .triage import triage_error
 from .uninstaller import apply_uninstall, audit_uninstall
-from .user_config import build_savable_init_config, load_user_config, resolve_runtime_context, save_user_config
+from .user_config import (
+    build_savable_init_config,
+    default_user_config,
+    load_user_config,
+    resolve_runtime_context,
+    save_user_config,
+)
 from .web_ui import start_dashboard_server
 
 
@@ -131,12 +139,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--upstream-group", default=None, help="Explicit upstream relay proxy-group name.")
     p_init.add_argument("--expected-lang", default=None, help="Optional target locale (e.g. en-US, en-GB, ja-JP).")
     p_init.add_argument("--expected-tz", default=None, help="Optional target timezone (e.g. America/New_York, Europe/London).")
+    p_init.add_argument(
+        "--app-direct-presets",
+        default=None,
+        help="Optional comma-separated App-Direct presets/groups to persist (e.g. cn-common, china-apps, uuremote,wechat).",
+    )
+    p_init.add_argument(
+        "--app-direct-extra-exe",
+        action="append",
+        default=None,
+        help="Optional extra domestic/remote-control exe name(s) to persist for App-Direct (repeatable).",
+    )
     p_init.add_argument("--detect-exit-tz", action="store_true", help="Probe exit IP metadata to detect expected_tz.")
     p_init.add_argument("--save", action="store_true", help="Persist discovered settings to ~/.ces-state/config.json.")
 
-    p_cfg = sub.add_parser("config", help="Inspect effective resolved configuration and ~/.ces-state/config.json.")
+    p_cfg = sub.add_parser("config", help="Inspect or update ~/.ces-state/config.json preferences.")
     cfg_sub = p_cfg.add_subparsers(dest="cfg_command", required=True)
     cfg_sub.add_parser("show", help="Show resolved runtime context and saved user config.")
+    p_cfg_set = cfg_sub.add_parser("set", help="Set a non-sensitive key in ~/.ces-state/config.json (e.g. app_direct_presets cn-common).")
+    p_cfg_set.add_argument("key", help="Config key name.")
+    p_cfg_set.add_argument("value", help="Value (comma-separated for list keys like app_direct_presets / app_direct_extra_exes; '' to clear).")
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Read-only OS, browser, proxy/Clash drift, privacy & 0-100 health score.")
@@ -414,10 +436,15 @@ def build_parser() -> argparse.ArgumentParser:
     ad_sub = p_ad.add_subparsers(dest="ad_command", required=True)
     p_ad_init = ad_sub.add_parser(
         "init",
-        help=f"Auto-discover installed apps from opt-in presets ({','.join(sorted(APP_DIRECT_PRESETS))}) and pin SHA-256.",
+        help=(
+            f"Auto-discover installed apps from opt-in presets/groups "
+            f"({','.join(sorted(set(APP_DIRECT_PRESETS) | set(APP_DIRECT_PRESET_ALIASES)))}) and pin SHA-256."
+        ),
     )
-    p_ad_init.add_argument("--presets", default="", help="Comma-separated opt-in app presets (empty by default).")
-    p_ad_init.add_argument("--extra-exe", action="append", default=[], help="Additional exe name(s) to discover.")
+    p_ad_init.add_argument("--presets", default="", help="Comma-separated opt-in app presets or groups (e.g. cn-common, uuremote,wechat).")
+    p_ad_init.add_argument("--extra-exe", action="append", default=[], help="Additional exe name(s) to discover (browsers/Claude forbidden).")
+    p_ad_init.add_argument("--auto-detect-remote", action="store_true", help="Automatically include any currently running remote-control software.")
+    p_ad_init.add_argument("--seed-from-runtime-yaml", default=None, help="Optional live Clash runtime YAML to pre-seed active TCP/UDP endpoints.")
     p_ad_init.add_argument("--policy", required=True, help="Output AppDirectPolicy JSON path.")
     p_ad_ver = ad_sub.add_parser("verify", help="Verify SHA-256 hashes of all pinned trusted binaries.")
     p_ad_ver.add_argument("--policy", required=True)
@@ -487,6 +514,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "init":
         from .align import recommended_lang_for_country
 
+        cli_presets = (
+            [p.strip() for p in args.app_direct_presets.split(",") if p.strip()]
+            if args.app_direct_presets is not None
+            else None
+        )
+        cli_extras = args.app_direct_extra_exe if args.app_direct_extra_exe is not None else None
+        if cli_presets is not None or cli_extras is not None:
+            resolve_preset_process_names(cli_presets or (), cli_extras or ())
+
         ctx = resolve_runtime_context(
             cli_proxy_mode=args.proxy_mode,
             cli_clash_dir=args.clash_dir,
@@ -496,6 +532,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cli_expected_lang=args.expected_lang,
             cli_expected_tz=args.expected_tz,
             cli_firewall_mode=args.firewall_mode,
+            cli_app_direct_presets=cli_presets,
+            cli_app_direct_extra_exes=cli_extras,
             ignore_saved_config=True,
         )
         detected_meta = None
@@ -518,6 +556,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 cli_expected_lang=args.expected_lang or (ctx["expected_lang"] if args.detect_exit_tz else None),
                 cli_expected_tz=args.expected_tz or (ctx["expected_tz"] if args.detect_exit_tz else None),
                 cli_firewall_mode=args.firewall_mode,
+                cli_app_direct_presets=cli_presets,
+                cli_app_direct_extra_exes=cli_extras,
             )
             saved_p = save_user_config(savable)
             out_payload["saved"] = True
@@ -528,9 +568,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_json(out_payload)
         return 0
 
-    if args.command == "config" and args.cfg_command == "show":
-        _print_json({"saved_config": load_user_config(), "resolved_runtime": resolve_runtime_context()})
-        return 0
+    if args.command == "config":
+        if args.cfg_command == "show":
+            _print_json({"saved_config": load_user_config(), "resolved_runtime": resolve_runtime_context()})
+            return 0
+        if args.cfg_command == "set":
+            allowed_keys = {k for k in default_user_config() if k != "schema_version"}
+            if args.key not in allowed_keys:
+                raise ValueError(f"Unknown config key '{args.key}'. Valid keys: {', '.join(sorted(allowed_keys))}")
+            cur = load_user_config()
+            if args.key in ("app_direct_presets", "app_direct_extra_exes"):
+                items = [t.strip() for t in str(args.value or "").split(",") if t.strip()]
+                if args.key == "app_direct_presets":
+                    resolve_preset_process_names(items, ())
+                else:
+                    resolve_preset_process_names((), items)
+                cur[args.key] = items
+            else:
+                cur[args.key] = args.value
+            saved_p = save_user_config(cur)
+            _print_json({"updated": args.key, "value": cur[args.key], "config_path": str(saved_p)})
+            return 0
 
     if args.command == "doctor":
         ctx = resolve_runtime_context(
@@ -971,6 +1029,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     presets=presets,
                     extra_exes=args.extra_exe,
                     policy_path=Path(args.policy),
+                    auto_detect_remote=args.auto_detect_remote,
+                    seed_runtime_yaml=Path(args.seed_from_runtime_yaml) if args.seed_from_runtime_yaml else None,
                 )
             )
             return 0

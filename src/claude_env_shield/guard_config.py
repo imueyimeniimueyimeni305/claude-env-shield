@@ -19,6 +19,7 @@ from pathlib import Path
 import socket
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
+from .app_direct import is_forbidden_app_direct_binary
 from .cidr import compute_physical_block_prefixes
 
 
@@ -75,6 +76,20 @@ RESIDENTIAL_PINNED_DOMAINS: Sequence[str] = (
 # Global QUIC UDP/443 & UDP/8443 block rules so browsers/clients fall back cleanly to proxied TCP
 QUIC_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
 QUIC_8443_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT"
+
+
+def build_pinned_domain_quic_reject_rules() -> List[str]:
+    """Return UDP/443 QUIC reject rules scoped to non-STUN residential-pinned domains.
+
+    Placed at Layer 1 when verified App-Direct PROCESS-PATH rules are active so browsers/clients
+    NEVER bypass QUIC rejection on Claude/Anthropic/Cloudflare/Stripe/OAuth domains while
+    trusted domestic & remote-control apps can still use UDP/443 & UDP/8443 to their own relays.
+    """
+    return [
+        f"AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{dom})),REJECT"
+        for dom in RESIDENTIAL_PINNED_DOMAINS
+        if not dom.startswith("stun.")
+    ]
 
 
 def _is_lan_rule(parts: Sequence[str]) -> bool:
@@ -164,6 +179,7 @@ def harden_clash_config(
     residential_group: str = "Residential-Exit",
     upstream_group: Optional[str] = "Upstream-Relay",
     management_ips: Iterable[str] = (),
+    app_direct_paths: Sequence[str] = (),
     enable_auto_route: bool = True,
     preserve_process_direct_rules: bool = True,
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
@@ -268,8 +284,13 @@ def harden_clash_config(
             target_idx = _rule_action_index(parts)
             if target_idx is not None and upper_parts[target_idx] in ("DIRECT", "COMPATIBLE"):
                 is_local = _is_lan_rule(parts)
-                # Only preserve pinned PROCESS-PATH (NEVER spoofable PROCESS-NAME!)
-                is_scoped_proc = preserve_process_direct_rules and upper_parts[0] == "PROCESS-PATH"
+                # Only preserve pinned non-forbidden PROCESS-PATH (NEVER browsers, Claude, shells, or PROCESS-NAME!)
+                is_scoped_proc = (
+                    preserve_process_direct_rules
+                    and upper_parts[0] == "PROCESS-PATH"
+                    and len(parts) >= 3
+                    and not is_forbidden_app_direct_binary(parts[1])
+                )
                 if not is_local and not is_scoped_proc:
                     # Route CN domestic rules to non-residential proxy group (when present) so domestic traffic
                     # does NOT pollute clean static residential exit reputation or burn residential quota!
@@ -280,17 +301,65 @@ def harden_clash_config(
             rewritten.append(",".join(parts))
         return rewritten
 
-    # 1. Rewrite non-LAN DIRECT/COMPATIBLE rules & sub-rules, and prepend QUIC UDP/443+8443 REJECT
-    #    + AI/Stripe/Cloudflare/OAuth/STUN/IP-check rules ABOVE App-Direct!
-    #    Also initialize rules on full proxy configs that omitted the `rules` key (while leaving startup stubs untouched).
+    # 1. Rewrite non-LAN DIRECT/COMPATIBLE rules & sub-rules, with strict layered precedence:
+    #    - When verified App-Direct PROCESS-PATH rules exist:
+    #        Layer 1: QUIC UDP/443 REJECT scoped to non-STUN RESIDENTIAL_PINNED_DOMAINS
+    #        Layer 2: DOMAIN-SUFFIX,<dom>,<residential_group> for all RESIDENTIAL_PINNED_DOMAINS
+    #        Layer 3: Verified PROCESS-PATH,<path>,DIRECT (above global QUIC reject so domestic/remote UDP/443 works!)
+    #        Layer 4: Global QUIC UDP/443 & UDP/8443 REJECT (still blocks browsers/Claude/unpinned apps)
+    #        Layer 5: Remaining rewritten rules & MATCH
+    #    - When NO App-Direct PROCESS-PATH rules exist:
+    #        [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE] + pinned domains + remaining rewritten rules.
     is_full_profile = "rules" in out or isinstance(out.get("proxies"), list) or isinstance(out.get("proxy-groups"), list)
     if is_full_profile:
         hardened_rules = _rewrite_rule_list(out.get("rules") or [])
-        pinned_top = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE] + [
-            f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS
-        ]
-        dedup_existing = [r for r in hardened_rules if r not in pinned_top]
-        out["rules"] = pinned_top + dedup_existing
+        pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
+        pinned_quic_rules = build_pinned_domain_quic_reject_rules()
+        global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
+
+        explicit_app_rules: List[str] = []
+        seen_app_low: set[str] = set()
+        for raw_p in app_direct_paths:
+            clean_p = str(raw_p).strip()
+            if not clean_p or is_forbidden_app_direct_binary(clean_p):
+                continue
+            rule_s = f"PROCESS-PATH,{clean_p},DIRECT"
+            if rule_s.lower() not in seen_app_low:
+                seen_app_low.add(rule_s.lower())
+                explicit_app_rules.append(rule_s)
+
+        preserved_app_rules: List[str] = []
+        remaining_rules: List[str] = []
+        managed_set = set(pinned_quic_rules) | set(pinned_domain_rules) | set(global_quic_rules)
+        for r in hardened_rules:
+            r_clean = r.strip()
+            if r_clean in managed_set:
+                continue
+            parts = [p.strip() for p in r_clean.split(",")]
+            if (
+                preserve_process_direct_rules
+                and len(parts) >= 3
+                and parts[0].upper() == "PROCESS-PATH"
+                and parts[-1].upper() == "DIRECT"
+                and not is_forbidden_app_direct_binary(parts[1])
+            ):
+                if r_clean.lower() not in seen_app_low:
+                    seen_app_low.add(r_clean.lower())
+                    preserved_app_rules.append(r_clean)
+                continue
+            remaining_rules.append(r_clean)
+
+        all_app_direct_rules = explicit_app_rules + preserved_app_rules
+        if all_app_direct_rules:
+            out["rules"] = (
+                pinned_quic_rules
+                + pinned_domain_rules
+                + all_app_direct_rules
+                + global_quic_rules
+                + remaining_rules
+            )
+        else:
+            out["rules"] = global_quic_rules + pinned_domain_rules + remaining_rules
 
     if isinstance(out.get("sub-rules"), dict):
         for sr_name, sr_rules in list(out["sub-rules"].items()):

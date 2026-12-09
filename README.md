@@ -17,9 +17,9 @@
 
 ---
 
-## Capability Matrix (`v1.2.1`)
+## Capability Matrix (`v1.2.2`)
 
-| Pillar | Capabilities Included in `v1.2.1` | Commands / Scripts |
+| Pillar | Capabilities Included in `v1.2.2` | Commands / Scripts |
 |---|---|---|
 | **1. Auto-Discovery & Global Config** | Automatically detects installed Clash/Mihomo clients (Clash Verge Rev, Mihomo Party `work/config.yaml` without touching GUI `config.yaml`, FlClash `com.follow\clash`, Nyanpasu, standalone Mihomo; HTTP, Windows Named Pipe, Unix Domain Socket with chunked transfer support, `0.0.0.0` loopback), infers custom residential & upstream groups (**single-hop** or **chained**) without listener hijacking, preserves user `hosts:` and supports `--hosts-from-plan` to eliminate split-DNS drift, auto-bumps colliding listener ports, routes CN rules safely after stripping `DIRECT`, supports `external-proxy` / `vpn` / `none` modes without `preflight` deadlocks, and aligns timezones across 80+ global regions | `ces init --save`, `ces config show`, `ces align --from-proxy --apply` |
 | **2. Fail-Closed Post-Ban Reset, Ban Ledger & Strict Pre-Flight Gate** | Records SHA-256 digests of banned exit IPs (`/32` + `/24` warning), browser/identity slots, and banned email hashes (for global + local `git config user.email` collision detection) in `~/.ces-state/ban-ledger.json` (`0600`); **`ces reset-wizard --apply`** fails closed if banned IP cannot be probed, isolates per-DB SQLite errors, handles live Clash log locks, cleans macOS Safari `Cookies.binarycookies` + `History.db` + sandbox storage, Firefox `places.sqlite` Gecko triggers + `logins.json`, Chromium `History`/`downloads`/`Login Data`/`Preferences`/`WebStorage` buckets, Windows WSL (preserving protected `skills/`/`hooks/`), `HKCU\Environment` `CLAUDE_CONFIG_DIR`, `.mcp.json` nested tokens & `~/.mcp-auth`; **`ces preflight`** strictly blocks stopped/unverified WSL2, polluted `ces-slot:*` profiles, unpurged `~/.ces-backups`, true OS-vs-exit TZ drift (ignoring `TZ` env), and any unreachable/403/451 Anthropic endpoint; **`ces backups purge --apply --shred`** zero-overwrites & deletes read-only backups safely | `ces reset-wizard --banned-slot <old> --purge-all-claude-dir --apply`, `ces backups purge --apply --shred`, `ces preflight --target-slot <new> --bind-slot` |
@@ -27,7 +27,7 @@
 | **4. Backup-First Cleanup & Telemetry Opt-Out** | Read-only audit by default; refuses to run while Claude is active; field-level `~/.claude.json` scrubbing (`userID`, `machineID`, `anonymousId`, `oauthAccount`); `.credentials.json`, `ant-did`, `statsig`, `telemetry`, proxy logs, Chrome/Edge `NativeMessagingHosts`, OS Credential Store audit; **SHA-256 backup + OS Trash/Recycle Bin only** + 1-click restore (never touches code, Skills, Hooks, MCP, or SSH) | `ces audit`, `ces clean --apply`, `ces restore`, `ces privacy audit`, `ces privacy apply` |
 | **5. Multi-Slot Identity, Isolated Browser & Sessions** | Archive & switch named local Claude identity slots cleanly; launch **native signed Chrome/Edge** with isolated `--user-data-dir` + auto-resolved proxy (and automatic WebRTC non-proxied UDP protection when not using TUN); backup & clean **only** `claude.ai`/`anthropic.com` browser storage; per-project session disk explorer & selective pruner | `ces identity save/list/switch/delete`, `ces browser launch --slot slot-a`, `ces browser clean-sites --apply`, `ces sessions list`, `ces sessions prune --older-than-days 30 --apply` |
 | **6. Health Score (0–100), Probes & Triage** | Deterministic **0–100 Health Score (A–F)**; 3-way Clash runtime drift audit (startup YAML vs synthesized YAML vs live Mihomo kernel); pure-Python RFC 5389 STUN UDP vs HTTP proxy (or transparent VPN `direct`) SHA-256 egress match; redacted ASN/geo-timezone check; semantic Anthropic endpoint reachability (distinguishes real `api.anthropic.com` 403/451, `451`/`/unavailable` geo-blocks & WAF `1020` hard denials from expected Cloudflare managed JS challenge on Python headless `claude.ai` probes); **401/403/429/529** root-cause triage | `ces doctor --run-probes`, `ces probe`, `ces triage --code 403 --run-probes` |
-| **7. Zero-Manual-Step Clash Hot-Hardening & Opt-In App-Direct** | Auto-discovers your active Clash JS override script via `profiles.yaml`, backs it up, idempotently injects fail-closed + exact `PROCESS-PATH` rules (single-hop or chained), validates with `node --check`, and **hot-reloads Mihomo without restarting**; optional opt-in signed-binary App-Direct presets (`slack`, `discord`, `zoom`, `teams`, `telegram`, `rustdesk`, `anydesk`, `wechat`, `todesk`, `sunlogin`, `qq`, `dingtalk`, `feishu`) with continuous `/32`+port+protocol firewall learning | `ces clash-harden --apply`, `ces app-direct init --presets <list> --policy <path>`, `scripts/windows/replicate-protection.ps1` |
+| **7. Zero-Manual-Step Clash Hot-Hardening & Remote-Safe App-Direct** | Auto-discovers your active Clash JS override script via `profiles.yaml`, backs it up, idempotently injects 5-layer fail-closed rules (pinned-domain QUIC reject -> `RESIDENTIAL_PINNED_DOMAINS` -> verified `PROCESS-PATH` App-Direct -> global QUIC UDP/443+8443 reject -> remaining rules) so trusted desktop/remote apps never suffer UDP/443 relay drops while browsers/Claude stay 100% locked; enforces strict browser/Claude/runtime denylist; expanded opt-in presets & group aliases (`remote-control`, `cn-common`, `china-apps`, `uuremote`, `todesk`, `sunlogin`, `wechat`, `wecom`, `qq`, `dingtalk`, `feishu`, `wemeet`, `wps`, `baidunetdisk`, `aliyundrive`, `cloudmusic`, `teamviewer`, `parsec`, `sunshine`, `slack`, `discord`, `zoom`, `teams`, `telegram`, `rustdesk`, `anydesk`); pre-seeds active TCP/UDP endpoints before firewall apply, allows non-DNS UDP ports (`1-52,54-852,854-65535`) on verified `/32` relay IPs, auto-protects active remote-control/RDP sessions, and requires interactive `COMMIT` confirmation on remote hosts | `ces config set app_direct_presets <list>`, `ces clash-harden --apply`, `ces app-direct init --presets <list> --auto-detect-remote --policy <path>`, `scripts/windows/replicate-protection.ps1` |
 | **8. Cross-Platform Fail-Closed Kill-Switch & Web UI** | One-command auto-discovering Windows replication (`replicate-protection.ps1`); Windows **IPv6 + IPv4 Kill-Switch** (CIDR-complement physical-NIC Block, Default Outbound Block, TUN GUID/NetLuid reboot checks, Hyper-V/WSL lockdown, dead-man's-switch watchdog) + **WFP Event 5157 fault-injection acceptance**; **macOS `pf`** & **Linux `nftables`** kill-switches (`--from-guard-plan` + SSH lockout protection); loopback-only dark-mode Web Dashboard + AI Agent Skill | `ces guard-plan`, `scripts/windows/replicate-protection.ps1`, `scripts/macos/pf-guard.sh`, `scripts/linux/nft-guard.sh`, `ces ui --open` |
 
 ---
@@ -158,13 +158,18 @@ ces triage --code 403 --run-probes
 
 - **Windows One-Command Auto-Discovering Replication** (Administrator PowerShell — auto-discovers your Clash/Mihomo client, custom group names, listener port, TUN adapter, and exit IP timezone; hot-hardens your active JS script; deploys IPv6 + IPv4 kill-switches with watchdogs; prints full rollback commands):
   ```powershell
-  # Zero hardcoded groups or regional presets:
+  # Zero hardcoded groups or regional presets (active remote-control apps like UU Remote/ToDesk/Sunlogin/RDP are auto-protected with an interactive COMMIT safety gate):
   .\scripts\windows\replicate-protection.ps1 -LockdownHyperV
 
-  # Optional: explicitly pin opt-in App-Direct apps, custom timezone, or allow private LAN:
+  # Optional: persist opt-in App-Direct presets once (e.g. "cn-common", "china-apps", "slack,zoom", or custom exe names):
+  ces config set app_direct_presets cn-common
+  ces config set app_direct_extra_exes MyDesktopApp.exe
+  .\scripts\windows\replicate-protection.ps1 -AllowPrivateLan -LockdownHyperV
+
+  # Or pass explicitly per run:
   .\scripts\windows\replicate-protection.ps1 `
-    -AppDirectPresets "slack,zoom" `
-    -TargetTimezone "Europe/London" `
+    -AppDirectPresets "cn-common" `
+    -TargetTimezone "America/Los_Angeles" `
     -AllowPrivateLan `
     -LockdownHyperV
   ```

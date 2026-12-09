@@ -45,6 +45,8 @@ param(
 
     [string]$ProxyUrl = 'http://127.0.0.1:7898',
 
+    [string]$AppDirectPolicyPath = '',
+
     [int]$WatchdogSeconds = 240,
 
     [switch]$IncludeRdpManagement,
@@ -475,6 +477,45 @@ if ($Mode -eq 'apply') {
                 -Protocol $h.protocol -RemoteAddress $h.address -RemotePort $h.port -PolicyStore PersistentStore | Out-Null
         }
 
+        # Atomically pre-create CES-AppDirect-* Allow rules BEFORE DefaultOutboundAction=Block so
+        # pre-seeded domestic apps & active remote-control sessions (e.g. UU Remote, WeChat, ToDesk)
+        # experience ZERO blackout gap between firewall apply and daemon startup.
+        $appDirectRuleCount = 0
+        if ($AppDirectPolicyPath -and (Test-Path -LiteralPath $AppDirectPolicyPath)) {
+            $adPol = Get-Content -LiteralPath $AppDirectPolicyPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $createdAdRules = @{}
+            foreach ($ep in @($adPol.endpoints)) {
+                if (-not $ep -or -not $ep.address -or -not $ep.protocol) { continue }
+                $epAddr = ([string]$ep.address).Trim()
+                $epProto = ([string]$ep.protocol).Trim().ToUpper()
+                if ($epAddr -notmatch '^\d{1,3}(?:\.\d{1,3}){3}$') { continue }
+                if ($epProto -ne 'TCP' -and $epProto -ne 'UDP') { continue }
+                $ipTok = $epAddr.Replace('.', '_')
+                if ($epProto -eq 'UDP') {
+                    $rName = 'CES-AppDirect-UDP-' + $ipTok
+                    if ($createdAdRules.ContainsKey($rName)) { continue }
+                    $createdAdRules[$rName] = $true
+                    New-NetFirewallRule -Name $rName -DisplayName $rName -Group $GroupName `
+                        -Direction Outbound -Action Allow -Profile Any -Program $corePath `
+                        -Protocol UDP -RemoteAddress $epAddr -RemotePort @('1-52', '54-852', '854-65535') `
+                        -PolicyStore PersistentStore | Out-Null
+                    $appDirectRuleCount++
+                } else {
+                    $epPort = 0
+                    if (-not [int]::TryParse([string]$ep.port, [ref]$epPort)) { continue }
+                    if ($epPort -lt 1 -or $epPort -gt 65535 -or $epPort -eq 53 -or $epPort -eq 853) { continue }
+                    $rName = 'CES-AppDirect-TCP-' + $ipTok + '-' + $epPort
+                    if ($createdAdRules.ContainsKey($rName)) { continue }
+                    $createdAdRules[$rName] = $true
+                    New-NetFirewallRule -Name $rName -DisplayName $rName -Group $GroupName `
+                        -Direction Outbound -Action Allow -Profile Any -Program $corePath `
+                        -Protocol TCP -RemoteAddress $epAddr -RemotePort ([string]$epPort) `
+                        -PolicyStore PersistentStore | Out-Null
+                    $appDirectRuleCount++
+                }
+            }
+        }
+
         New-NetFirewallRule -Name 'CES-IPv4-DHCP' -DisplayName 'CES IPv4 DHCP' -Group $GroupName `
             -Direction Outbound -Action Allow -Profile Any -Program (Join-Path $env:SystemRoot 'System32\svchost.exe') `
             -Service Dhcp -Protocol UDP -LocalPort 68 -RemotePort 67 -RemoteAddress 'LocalSubnet','255.255.255.255' `
@@ -534,12 +575,13 @@ if ($Mode -eq 'apply') {
 
         Assert-IPv6Guard
         Save-Json @{
-            applied              = $true
-            default_outbound     = 'Block'
-            first_hop_count      = $hIndex
-            management_count     = $mIndex
-            watchdog_seconds     = $WatchdogSeconds
-            utc                  = [DateTime]::UtcNow.ToString('o')
+            applied               = $true
+            default_outbound      = 'Block'
+            first_hop_count       = $hIndex
+            app_direct_rule_count = $appDirectRuleCount
+            management_count      = $mIndex
+            watchdog_seconds      = $WatchdogSeconds
+            utc                   = [DateTime]::UtcNow.ToString('o')
         } 'applied.json'
         Write-Output (Get-Content (Join-Path $run 'applied.json') -Raw)
     } catch {

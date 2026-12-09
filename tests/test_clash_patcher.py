@@ -88,9 +88,11 @@ def test_discover_and_idempotent_js_hardening_executes_cleanly(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
-    assert out["rules"][0] == "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+    assert "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT" in out["rules"]
+    assert "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" in out["rules"]
     assert r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT" in out["rules"]
     assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT")
+    assert out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT") < out["rules"].index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
     assert "GEOIP,CN,Residential-Exit" in out["rules"]
     assert "GEOIP,LAN,DIRECT" in out["rules"]
     assert out["dns"]["ipv6"] is False
@@ -120,9 +122,11 @@ def test_hot_harden_applies_and_rolls_back_on_reload_failure(tmp_path: Path):
     assert len(ok_client.reloaded_paths) == 1
     rt = yaml.safe_load((cdir / "clash-verge.yaml").read_text(encoding="utf-8"))
     assert rt["tun"]["auto-route"] is True
-    assert rt["rules"][0] == "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+    assert "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT" in rt["rules"]
+    assert "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT" in rt["rules"]
     assert r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT" in rt["rules"]
     assert rt["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < rt["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT")
+    assert rt["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT") < rt["rules"].index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
 
     # 2. Failed hot-reload MUST roll back all modified files automatically
     cdir2 = _seed_fake_clash_verge(tmp_path / "case2")

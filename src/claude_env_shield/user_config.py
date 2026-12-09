@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .backup import atomic_write_text
 
@@ -39,7 +39,29 @@ def default_user_config() -> Dict[str, Any]:
         "expected_tz": "auto",
         "firewall_mode": "auto",
         "app_direct_presets": [],
+        "app_direct_extra_exes": [],
     }
+
+
+def _normalize_string_list(val: Any) -> List[str]:
+    """Normalize a list or comma-separated string into a deduplicated list of trimmed tokens."""
+    raw_items: List[str] = []
+    if isinstance(val, str):
+        raw_items = [tok.strip() for tok in val.split(",") if tok.strip()]
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            for tok in str(item or "").split(","):
+                s = tok.strip()
+                if s:
+                    raw_items.append(s)
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        low = item.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(item)
+    return out
 
 
 def _restrict_posix_permissions(path: Path, mode: int) -> None:
@@ -87,8 +109,12 @@ def load_user_config(
         base["proxy_mode"] = "auto"
     if base.get("firewall_mode") not in VALID_FIREWALL_MODES:
         base["firewall_mode"] = "auto"
-    if not isinstance(base.get("app_direct_presets"), list):
-        base["app_direct_presets"] = []
+    env_presets = os.environ.get("CES_APP_DIRECT_PRESETS")
+    if env_presets is not None and env_presets.strip():
+        base["app_direct_presets"] = _normalize_string_list(env_presets)
+    else:
+        base["app_direct_presets"] = _normalize_string_list(base.get("app_direct_presets"))
+    base["app_direct_extra_exes"] = _normalize_string_list(base.get("app_direct_extra_exes"))
     return base
 
 
@@ -123,6 +149,8 @@ def resolve_runtime_context(
     cli_expected_lang: Optional[str] = None,
     cli_expected_tz: Optional[str] = None,
     cli_firewall_mode: Optional[str] = None,
+    cli_app_direct_presets: Optional[Sequence[str]] = None,
+    cli_app_direct_extra_exes: Optional[Sequence[str]] = None,
     ignore_saved_config: bool = False,
     home: Optional[Path] = None,
     platform_name: Optional[str] = None,
@@ -130,12 +158,17 @@ def resolve_runtime_context(
     """Resolve effective runtime parameters: CLI > env (CES_*) > config.json > auto-discovery > safe defaults.
 
     Pass `ignore_saved_config=True` during `ces init` so re-running init always performs fresh
-    live discovery instead of letting stale saved defaults shadow newly installed proxy clients.
+    live discovery instead of letting stale saved defaults shadow newly installed proxy clients,
+    while preserving explicit user App-Direct presets/exes unless overridden via CLI.
     """
     from .discovery import discover_proxy_installation, infer_clash_topology
 
-    cfg = default_user_config() if ignore_saved_config else load_user_config(home=home)
+    saved_cfg = load_user_config(home=home)
+    cfg = default_user_config() if ignore_saved_config else dict(saved_cfg)
     if ignore_saved_config:
+        # Preserve explicitly configured domestic/App-Direct preferences across fresh `ces init`
+        cfg["app_direct_presets"] = list(saved_cfg.get("app_direct_presets") or [])
+        cfg["app_direct_extra_exes"] = list(saved_cfg.get("app_direct_extra_exes") or [])
         # Still honor explicit CES_* env overrides during fresh init
         for env_k, cfg_k in (
             ("CES_PROXY_MODE", "proxy_mode"),
@@ -151,6 +184,9 @@ def resolve_runtime_context(
             val = os.environ.get(env_k)
             if val is not None and val.strip():
                 cfg[cfg_k] = val.strip()
+        env_presets = os.environ.get("CES_APP_DIRECT_PRESETS")
+        if env_presets is not None and env_presets.strip():
+            cfg["app_direct_presets"] = _normalize_string_list(env_presets)
 
     override_dir = Path(cli_clash_dir) if cli_clash_dir else (Path(cfg["clash_dir"]) if cfg.get("clash_dir") else None)
     disc = discover_proxy_installation(home=home, platform_name=platform_name, clash_dir=override_dir)
@@ -212,6 +248,17 @@ def resolve_runtime_context(
     if fw_mode == "auto":
         fw_mode = "strict" if eff_mode in ("clash-verge", "mihomo") else "advisory"
 
+    eff_app_presets = (
+        _normalize_string_list(cli_app_direct_presets)
+        if cli_app_direct_presets is not None
+        else _normalize_string_list(cfg.get("app_direct_presets"))
+    )
+    eff_app_extras = (
+        _normalize_string_list(cli_app_direct_extra_exes)
+        if cli_app_direct_extra_exes is not None
+        else _normalize_string_list(cfg.get("app_direct_extra_exes"))
+    )
+
     return {
         "proxy_mode": eff_mode,
         "proxy_client": disc.get("proxy_client"),
@@ -228,6 +275,8 @@ def resolve_runtime_context(
         "expected_lang": expected_lang,
         "expected_tz": expected_tz,
         "firewall_mode": fw_mode,
+        "app_direct_presets": eff_app_presets,
+        "app_direct_extra_exes": eff_app_extras,
         "discovered_groups": topo.get("available_groups") or [],
         "topology": topo,
     }
@@ -244,6 +293,8 @@ def build_savable_init_config(
     cli_expected_lang: Optional[str] = None,
     cli_expected_tz: Optional[str] = None,
     cli_firewall_mode: Optional[str] = None,
+    cli_app_direct_presets: Optional[Sequence[str]] = None,
+    cli_app_direct_extra_exes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build config.json payload from `ces init --save` WITHOUT freezing unresolved fallbacks over 'auto'."""
     has_clash = bool(ctx.get("runtime_yaml"))
@@ -270,6 +321,16 @@ def build_savable_init_config(
         else (ctx["upstream_group"] if ctx.get("upstream_group") else "auto")
     )
     saved_fw_mode = cli_firewall_mode if cli_firewall_mode else "auto"
+    saved_presets = (
+        _normalize_string_list(cli_app_direct_presets)
+        if cli_app_direct_presets is not None
+        else _normalize_string_list(ctx.get("app_direct_presets"))
+    )
+    saved_extras = (
+        _normalize_string_list(cli_app_direct_extra_exes)
+        if cli_app_direct_extra_exes is not None
+        else _normalize_string_list(ctx.get("app_direct_extra_exes"))
+    )
 
     return {
         "proxy_mode": saved_mode,
@@ -283,4 +344,6 @@ def build_savable_init_config(
         "expected_lang": cli_expected_lang or ctx["expected_lang"] or "auto",
         "expected_tz": cli_expected_tz or ctx["expected_tz"] or "auto",
         "firewall_mode": saved_fw_mode,
+        "app_direct_presets": saved_presets,
+        "app_direct_extra_exes": saved_extras,
     }

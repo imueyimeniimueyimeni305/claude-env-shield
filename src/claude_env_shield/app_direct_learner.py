@@ -34,6 +34,8 @@ from .app_direct import (
     AppDirectPolicy,
     DirectTuple,
     TrustedBinary,
+    UDP_NON_DNS_PORT_RANGES,
+    is_forbidden_app_direct_binary,
     merge_candidate_tuples,
     recompute_block_prefixes_for_policy,
     validate_candidate_tuple,
@@ -41,25 +43,80 @@ from .app_direct import (
 )
 from .backup import atomic_write_text, sha256_file
 from .clash_client import ClashClient
+from .guard_config import RESIDENTIAL_PINNED_DOMAINS
 from .redaction import is_public_ipv4
 
-# Optional opt-in Windows process-name presets for messaging & remote-control apps.
-# Note: Embedded browser helpers (like WeChatAppEx.exe) are intentionally EXCLUDED
-# so opening web links inside messaging apps never bypasses proxy isolation.
+# Optional opt-in Windows process-name presets for messaging, productivity & remote-control apps.
+# Note: Browsers & embedded browser helpers (e.g. WeChatAppEx.exe, msedgewebview2.exe) are
+# strictly forbidden via FORBIDDEN_APP_DIRECT_BINARIES so web links never bypass proxy isolation.
 APP_DIRECT_PRESETS: Dict[str, Tuple[str, ...]] = {
+    # Global messaging & conferencing
     "slack": ("slack.exe",),
     "discord": ("Discord.exe",),
     "zoom": ("Zoom.exe",),
     "teams": ("ms-teams.exe", "Teams.exe"),
     "telegram": ("Telegram.exe",),
-    "rustdesk": ("rustdesk.exe",),
-    "anydesk": ("AnyDesk.exe",),
-    "wechat": ("Weixin.exe", "WeChat.exe"),
+    # Remote desktop / remote control (global & domestic)
+    "uuremote": (
+        "GameViewer.exe",
+        "GameViewerServer.exe",
+        "GameViewerService.exe",
+        "GameViewerHealth.exe",
+        "UURemote.exe",
+        "UURemoteService.exe",
+    ),
     "todesk": ("ToDesk.exe", "ToDesk_Service.exe"),
     "sunlogin": ("AweSun.exe", "awesun_guard.exe", "SunloginClient.exe"),
-    "qq": ("QQ.exe",),
+    "rustdesk": ("rustdesk.exe",),
+    "anydesk": ("AnyDesk.exe",),
+    "teamviewer": ("TeamViewer.exe", "TeamViewer_Service.exe"),
+    "parsec": ("parsecd.exe", "pservice.exe"),
+    "sunshine": ("sunshine.exe",),
+    # Domestic messaging, office, cloud drives & media
+    "wechat": ("Weixin.exe", "WeChat.exe"),
+    "wecom": ("WXWork.exe",),
+    "qq": ("QQ.exe", "TIM.exe"),
     "dingtalk": ("DingTalk.exe",),
-    "feishu": ("Feishu.exe",),
+    "feishu": ("Feishu.exe", "Lark.exe"),
+    "wemeet": ("wemeetapp.exe", "TencentMeeting.exe"),
+    "wps": ("wps.exe", "wpsoffice.exe"),
+    "baidunetdisk": ("BaiduNetdisk.exe",),
+    "aliyundrive": ("aDrive.exe",),
+    "cloudmusic": ("cloudmusic.exe",),
+}
+
+REMOTE_CONTROL_PRESETS = frozenset(
+    {"uuremote", "todesk", "sunlogin", "rustdesk", "anydesk", "teamviewer", "parsec", "sunshine"}
+)
+
+APP_DIRECT_PRESET_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "remote-control": tuple(sorted(REMOTE_CONTROL_PRESETS)),
+    "cn-common": (
+        "uuremote",
+        "todesk",
+        "sunlogin",
+        "wechat",
+        "wecom",
+        "qq",
+        "dingtalk",
+        "feishu",
+        "wemeet",
+    ),
+    "china-apps": (
+        "uuremote",
+        "todesk",
+        "sunlogin",
+        "wechat",
+        "wecom",
+        "qq",
+        "dingtalk",
+        "feishu",
+        "wemeet",
+        "wps",
+        "baidunetdisk",
+        "aliyundrive",
+        "cloudmusic",
+    ),
 }
 
 
@@ -68,7 +125,26 @@ def _default_win_search_roots() -> List[Path]:
     roots: List[Path] = []
     pf = os.environ.get("ProgramFiles")
     pf86 = os.environ.get("ProgramFiles(x86)")
-    subfolders = ("Tencent", "ToDesk", "Oray", "RustDesk", "AnyDesk", "Slack", "Zoom", "Telegram Desktop")
+    subfolders = (
+        "Tencent",
+        "WXWork",
+        "NetEase",
+        "ToDesk",
+        "Oray",
+        "RustDesk",
+        "AnyDesk",
+        "TeamViewer",
+        "Parsec",
+        "Sunshine",
+        "Slack",
+        "Zoom",
+        "Telegram Desktop",
+        "DingTalk",
+        "ByteDance",
+        "Kingsoft",
+        "Baidu",
+        "Aliyun",
+    )
     for base in (pf, pf86):
         if not base:
             continue
@@ -102,27 +178,93 @@ _WINSOCK_DENIED_TAIL = (
 
 
 def resolve_preset_process_names(presets: Iterable[str], extra_names: Iterable[str] = ()) -> List[str]:
-    """Expand preset names (e.g. 'wechat,todesk,sunlogin') plus custom exe names."""
-    resolved: List[str] = []
-    seen = set()
+    """Expand preset names & group aliases (e.g. 'cn-common', 'remote-control', 'uuremote,wechat') plus custom exe names."""
+    expanded_presets: List[str] = []
     for p in presets:
         key = p.strip().lower()
         if not key:
             continue
-        if key not in APP_DIRECT_PRESETS:
-            raise ValueError(
-                f"Unknown preset '{p}'. Valid presets: {', '.join(sorted(APP_DIRECT_PRESETS))}"
-            )
+        if key in APP_DIRECT_PRESET_ALIASES:
+            expanded_presets.extend(APP_DIRECT_PRESET_ALIASES[key])
+        elif key in APP_DIRECT_PRESETS:
+            expanded_presets.append(key)
+        else:
+            valid = sorted(set(APP_DIRECT_PRESETS) | set(APP_DIRECT_PRESET_ALIASES))
+            raise ValueError(f"Unknown preset '{p}'. Valid presets/groups: {', '.join(valid)}")
+
+    resolved: List[str] = []
+    seen = set()
+    for key in expanded_presets:
         for exe in APP_DIRECT_PRESETS[key]:
+            if is_forbidden_app_direct_binary(exe):
+                continue
             if exe.lower() not in seen:
                 seen.add(exe.lower())
                 resolved.append(exe)
     for raw in extra_names:
         name = raw.strip()
-        if name and name.lower() not in seen:
+        if not name:
+            continue
+        if is_forbidden_app_direct_binary(name):
+            raise ValueError(
+                f"Refusing to add forbidden browser/Claude/runtime binary '{name}' to App-Direct "
+                "(would bypass fail-closed residential proxy isolation)."
+            )
+        if name.lower() not in seen:
             seen.add(name.lower())
             resolved.append(name)
     return resolved
+
+
+def detect_running_remote_control_presets() -> Dict[str, Any]:
+    """Detect currently running Windows remote-control apps (UU Remote, ToDesk, Sunlogin, RustDesk, AnyDesk, etc.)."""
+    if sys.platform != "win32":
+        return {"detected_presets": [], "detected_processes": []}
+
+    exe_to_preset: Dict[str, str] = {}
+    for preset in sorted(REMOTE_CONTROL_PRESETS):
+        for exe in APP_DIRECT_PRESETS.get(preset, ()):
+            exe_to_preset[exe.lower()] = preset
+
+    detected_presets: set[str] = set()
+    detected_procs: List[str] = []
+    seen_procs: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -Unique) | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        raw = proc.stdout.strip()
+        if raw:
+            names = json.loads(raw)
+            if isinstance(names, str):
+                names = [names]
+            for name in names or []:
+                s = str(name or "").strip()
+                low = s.lower()
+                if low in exe_to_preset:
+                    detected_presets.add(exe_to_preset[low])
+                    if low not in seen_procs:
+                        seen_procs.add(low)
+                        detected_procs.append(s)
+    except Exception:
+        pass
+
+    return {
+        "detected_presets": sorted(detected_presets),
+        "detected_processes": sorted(detected_procs),
+    }
 
 
 def _extract_exe_from_commandline(raw_cmd: str) -> Optional[Path]:
@@ -154,11 +296,13 @@ def discover_installed_binaries(
          even on non-C drives and even when run non-elevated!)
       3. Standard OS install roots (+ Registry Uninstall InstallLocation when scanning real host)
     """
-    want = {n.lower(): n for n in process_names}
+    want = {n.lower(): n for n in process_names if not is_forbidden_app_direct_binary(n)}
     found_paths: Dict[str, Path] = {}
     extra_sibling_roots: List[Path] = []
 
     def _record(fp: Path) -> None:
+        if is_forbidden_app_direct_binary(fp.name):
+            return
         try:
             resolved = fp.resolve()
         except OSError:
@@ -221,7 +365,21 @@ def discover_installed_binaries(
     if search_roots is None and sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA")
         if local:
-            for sub in ("Programs", "Tencent", "Feishu", "DingTalk"):
+            for sub in (
+                "Programs",
+                "Tencent",
+                "WXWork",
+                "WeMeet",
+                "NetEase",
+                "Feishu",
+                "Lark",
+                "DingTalk",
+                "ByteDance",
+                "Kingsoft",
+                "Baidu",
+                "aDrive",
+                "CloudMusic",
+            ):
                 cand = Path(local) / sub
                 if cand.is_dir():
                     roots.append(cand)
@@ -259,6 +417,156 @@ def discover_installed_binaries(
     return pinned
 
 
+def _is_pinned_residential_host(host: str) -> bool:
+    """Return True if host matches any anti-split-brain residential domain (never seed to App-Direct)."""
+    clean = str(host or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    return any(clean == d or clean.endswith("." + d) for d in RESIDENTIAL_PINNED_DOMAINS)
+
+
+def seed_live_endpoints_for_policy(
+    policy: AppDirectPolicy,
+    *,
+    runtime_yaml: Optional[Path] = None,
+    client: Optional[ClashClient] = None,
+    include_os_tcp: bool = True,
+) -> Dict[str, Any]:
+    """Pre-seed active TCP/UDP endpoints for pinned binaries BEFORE strict firewall apply.
+
+    Reads:
+      1. Live Mihomo `/connections` matching exact pinned `metadata.processPath` (captures active
+         TCP AND UDP relay IPs for UU Remote, WeChat, ToDesk, Tencent Meeting, etc. even while
+         they are transitioning from proxy to DIRECT — while rejecting any pinned residential domain,
+         Cloudflare Anycast, public DNS, fake-IP, private IP, or forbidden port!).
+      2. Live Windows `Get-NetTCPConnection -State Established` for PIDs whose `ExecutablePath`
+         matches a pinned binary (captures direct signaling sockets before Clash TUN activates).
+    """
+    by_path, by_name = _build_trust_index(policy)
+    if not by_path:
+        return {"seeded": 0, "sources": []}
+
+    candidates: List[DirectTuple] = []
+    sources: List[str] = []
+
+    ctl = client
+    if ctl is None and runtime_yaml is not None and Path(runtime_yaml).is_file():
+        try:
+            ctl = ClashClient.from_runtime_yaml(Path(runtime_yaml))
+        except Exception:
+            ctl = None
+
+    if ctl is not None:
+        try:
+            conns = ctl.get_connections().get("connections") or []
+            sources.append("clash_connections")
+            for conn in conns:
+                if not isinstance(conn, dict):
+                    continue
+                meta = conn.get("metadata") or {}
+                proc_path = str(meta.get("processPath") or "").strip()
+                if not proc_path:
+                    continue
+                norm_proc = os.path.normcase(str(Path(proc_path)))
+                if norm_proc not in by_path:
+                    continue
+                canonical_name = by_path[norm_proc]
+                host = str(meta.get("host") or "").strip()
+                if _is_pinned_residential_host(host):
+                    continue
+                network = str(meta.get("network") or "").upper()
+                dest_ip = str(meta.get("destinationIP") or "").strip()
+                dest_port = meta.get("destinationPort")
+                if not dest_ip and conn.get("chains") == ["DIRECT"]:
+                    peer = meta.get("remoteDestination")
+                    if isinstance(peer, str) and peer.strip():
+                        if peer.count(":") == 1:
+                            addr_p, port_p = peer.split(":", 1)
+                            if port_p == str(dest_port):
+                                dest_ip = addr_p.strip()
+                        else:
+                            dest_ip = peer.strip()
+                cand = validate_candidate_tuple(
+                    process_name=canonical_name,
+                    address=dest_ip,
+                    port=dest_port,
+                    protocol=network,
+                    allowed_process_names=by_name.keys(),
+                )
+                if cand is not None:
+                    candidates.append(cand)
+        except Exception:
+            pass
+
+    if include_os_tcp and sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                    "$pmap = @{}; "
+                    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath } | "
+                    "  ForEach-Object { $pmap[[string]$_.ProcessId] = $_.ExecutablePath }; "
+                    "$rows = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | ForEach-Object { "
+                    "  $ep = $pmap[[string]$_.OwningProcess]; "
+                    "  if ($ep) { [pscustomobject]@{ path=$ep; ip=$_.RemoteAddress; port=$_.RemotePort } } "
+                    "}); "
+                    "$rows | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+            )
+            raw = proc.stdout.strip()
+            if raw:
+                sources.append("os_tcp")
+                rows = json.loads(raw)
+                if isinstance(rows, dict):
+                    rows = [rows]
+                for row in rows or []:
+                    ep = str(row.get("path") or "").strip()
+                    if not ep:
+                        continue
+                    norm_ep = os.path.normcase(str(Path(ep)))
+                    if norm_ep not in by_path:
+                        continue
+                    cand = validate_candidate_tuple(
+                        process_name=by_path[norm_ep],
+                        address=str(row.get("ip") or ""),
+                        port=row.get("port"),
+                        protocol="TCP",
+                        allowed_process_names=by_name.keys(),
+                    )
+                    if cand is not None:
+                        candidates.append(cand)
+        except Exception:
+            pass
+
+    # Merge in batch-sized chunks up to initial cap (64) so multi-app hosts seed cleanly without deadlock
+    total_seeded = 0
+    chunk_size = max(1, policy.limits.max_per_batch)
+    max_initial = min(policy.limits.max_per_hour, 64)
+    dedup_cands: List[DirectTuple] = []
+    seen_k = set()
+    for c in candidates:
+        if c.key() not in seen_k:
+            seen_k.add(c.key())
+            dedup_cands.append(c)
+    for idx in range(0, min(len(dedup_cands), max_initial), chunk_size):
+        chunk = dedup_cands[idx : idx + chunk_size]
+        res = merge_candidate_tuples(policy, chunk, recent_hour_added=total_seeded)
+        if res.get("paused"):
+            break
+        total_seeded += int(res.get("accepted", 0))
+
+    return {"seeded": total_seeded, "sources": sources}
+
+
 def init_app_direct_policy(
     *,
     presets: Sequence[str],
@@ -266,21 +574,76 @@ def init_app_direct_policy(
     policy_path: Path,
     search_roots: Optional[Sequence[Path]] = None,
     include_running_processes: bool = True,
+    auto_detect_remote: bool = False,
+    seed_runtime_yaml: Optional[Path] = None,
+    preserve_existing_endpoints: bool = True,
+    client: Optional[ClashClient] = None,
+    include_os_tcp_seed: bool = True,
 ) -> Dict[str, Any]:
-    """Discover installed preset binaries, pin SHA-256 digests, and write AppDirectPolicy JSON."""
-    names = resolve_preset_process_names(presets, extra_exes)
+    """Discover installed preset binaries, pin SHA-256 digests, preserve/seed live endpoints, and write policy JSON."""
+    eff_presets = list(presets)
+    auto_remote: Dict[str, Any] = {"detected_presets": [], "detected_processes": []}
+    if auto_detect_remote:
+        auto_remote = detect_running_remote_control_presets()
+        for rp in auto_remote["detected_presets"]:
+            if rp not in [p.strip().lower() for p in eff_presets]:
+                eff_presets.append(rp)
+
+    names = resolve_preset_process_names(eff_presets, extra_exes)
     pinned = discover_installed_binaries(
         names,
         search_roots=search_roots,
         include_running_processes=include_running_processes,
     )
     policy = AppDirectPolicy(schema_version=1, trusted_binaries=pinned)
+
+    preserved_count = 0
+    if preserve_existing_endpoints and policy_path.is_file() and pinned:
+        try:
+            old_pol = AppDirectPolicy.load(policy_path)
+            allowed_names = {b.name.lower() for b in pinned}
+            for ep in old_pol.endpoints:
+                cand = validate_candidate_tuple(
+                    process_name=str(ep.get("process_name") or ""),
+                    address=str(ep.get("address") or ""),
+                    port=ep.get("port"),
+                    protocol=str(ep.get("protocol") or ""),
+                    allowed_process_names=allowed_names,
+                )
+                if cand is not None:
+                    row = cand.to_dict()
+                    if ep.get("added_utc"):
+                        row["added_utc"] = ep["added_utc"]
+                    policy.endpoints.append(row)
+                    preserved_count += 1
+            policy.preserved_addresses = [
+                addr for addr in old_pol.preserved_addresses if is_public_ipv4(str(addr))
+            ]
+        except Exception:
+            pass
+
+    seed_info: Dict[str, Any] = {"seeded": 0, "sources": []}
+    if pinned and (seed_runtime_yaml is not None or client is not None):
+        seed_info = seed_live_endpoints_for_policy(
+            policy,
+            runtime_yaml=seed_runtime_yaml,
+            client=client,
+            include_os_tcp=include_os_tcp_seed,
+        )
+
     policy.save(policy_path)
     return {
         "policy_path": str(policy_path),
+        "effective_presets": eff_presets,
+        "auto_detected_remote_presets": auto_remote["detected_presets"],
+        "auto_detected_remote_processes": auto_remote["detected_processes"],
         "requested_names": names,
         "pinned_count": len(pinned),
         "pinned_binaries": [{"name": b.name, "sha256_prefix": b.sha256[:12]} for b in pinned],
+        "preserved_endpoints": preserved_count,
+        "seeded_endpoints": seed_info["seeded"],
+        "seed_sources": seed_info["sources"],
+        "total_endpoints": len(policy.endpoints),
     }
 
 
@@ -307,6 +670,8 @@ def parse_live_connection_event(
     if connection.get("chains") != ["DIRECT"]:
         return None
     meta = connection.get("metadata") or {}
+    if _is_pinned_residential_host(str(meta.get("host") or "")):
+        return None
     proc_name = str(meta.get("process") or "")
     proc_path = str(meta.get("processPath") or "")
     network = str(meta.get("network") or "").upper()
@@ -458,20 +823,48 @@ def _apply_windows_firewall_app_direct(
     def _q(val: str) -> str:
         return "'" + str(val).replace("'", "''") + "'"
 
+    # Build canonical rule list:
+    # - TCP tuples get exact /32 + exact port Allow rules (CES-AppDirect-TCP-<ip>-<port>)
+    # - UDP tuples deduplicate by /32 IP and get non-DNS UDP Allow rules (CES-AppDirect-UDP-<ip>,
+    #   ports 1-52, 54-852, 854-65535) so remote-control & VoIP/messaging UDP port-hopping on
+    #   verified relay IPs never drops frames while strictly blocking DNS ports 53 & 853.
+    rule_specs: List[Dict[str, Any]] = []
+    seen_rule_names: set[str] = set()
+    for t in new_tuples:
+        ip_tok = t.address.replace(".", "_")
+        if t.protocol.upper() == "UDP":
+            rname = f"CES-AppDirect-UDP-{ip_tok}"
+            if rname in seen_rule_names:
+                continue
+            seen_rule_names.add(rname)
+            rule_specs.append(
+                {
+                    "name": rname,
+                    "protocol": "UDP",
+                    "address": t.address,
+                    "ports": list(UDP_NON_DNS_PORT_RANGES),
+                }
+            )
+        else:
+            rname = f"CES-AppDirect-TCP-{ip_tok}-{int(t.port)}"
+            if rname in seen_rule_names:
+                continue
+            seen_rule_names.add(rname)
+            rule_specs.append(
+                {
+                    "name": rname,
+                    "protocol": "TCP",
+                    "address": t.address,
+                    "ports": [str(int(t.port))],
+                }
+            )
+
     payload = {
         "group_name": group_name,
         "block_rule_name": block_rule_name,
         "core_exe_path": core_exe_path,
         "block_prefixes": list(updated_block_prefixes),
-        "tuples": [
-            {
-                "name": f"CES-AppDirect-{t.protocol}-{t.address.replace('.', '_')}-{t.port}",
-                "protocol": t.protocol,
-                "address": t.address,
-                "port": int(t.port),
-            }
-            for t in new_tuples
-        ],
+        "tuples": rule_specs,
     }
 
     with tempfile.TemporaryDirectory(prefix="ces-fw-sync-") as td:
@@ -485,18 +878,13 @@ def _apply_windows_firewall_app_direct(
                     "$ErrorActionPreference = 'Stop'",
                     f"$cfg = Get-Content -LiteralPath {_q(str(data_file))} -Raw -Encoding UTF8 | ConvertFrom-Json",
                     "$blk = Get-NetFirewallRule -PolicyStore PersistentStore -Name $cfg.block_rule_name",
-                    "$liveNames = @(Get-NetAdapter | Where-Object { $_.InterfaceAlias -ne " + _q(tun_interface_alias) + " -and $_.InterfaceType -ne 24 } | Select-Object -ExpandProperty Name)",
-                    "$ifFilt = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $blk -ErrorAction SilentlyContinue",
-                    "$phys = @($ifFilt.InterfaceAlias | Where-Object { $_ -and $_ -ne 'Any' -and $_ -notmatch '^\\{[0-9A-Fa-f-]+\\}$' -and ($liveNames -contains $_) })",
-                    "if (-not $phys.Count) { $phys = $liveNames }",
-                    "if (-not $phys.Count) { throw 'No non-TUN adapter found' }",
                     "$oldAddr = @((Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $blk).RemoteAddress)",
                     "$existingRuleNames = @((Get-NetFirewallRule -PolicyStore PersistentStore -Group $cfg.group_name -ErrorAction SilentlyContinue).Name)",
                     "$newlyCreated = @()",
                     "try {",
                     "  foreach ($t in @($cfg.tuples)) {",
                     "    if ($existingRuleNames -notcontains $t.name) {",
-                    "      New-NetFirewallRule -PolicyStore PersistentStore -Name $t.name -DisplayName $t.name -Group $cfg.group_name -Direction Outbound -Action Allow -Profile Any -Program $cfg.core_exe_path -Protocol $t.protocol -RemoteAddress $t.address -RemotePort ([int]$t.port) -InterfaceAlias $phys | Out-Null",
+                    "      New-NetFirewallRule -PolicyStore PersistentStore -Name $t.name -DisplayName $t.name -Group $cfg.group_name -Direction Outbound -Action Allow -Profile Any -Program $cfg.core_exe_path -Protocol $t.protocol -RemoteAddress $t.address -RemotePort @($t.ports) | Out-Null",
                     "      $newlyCreated += $t.name",
                     "    }",
                     "  }",
@@ -518,7 +906,7 @@ def _apply_windows_firewall_app_direct(
         )
     if proc.returncode != 0:
         raise RuntimeError("Windows Firewall App-Direct transaction failed and was rolled back.")
-    return {"firewall_updated": True, "added_rules": len(new_tuples), "block_prefix_count": len(updated_block_prefixes)}
+    return {"firewall_updated": True, "added_rules": len(rule_specs), "block_prefix_count": len(updated_block_prefixes)}
 
 
 def _count_recent_hour_added(policy: AppDirectPolicy) -> int:
