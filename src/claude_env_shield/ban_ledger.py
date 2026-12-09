@@ -652,6 +652,15 @@ def run_preflight_gate(
     if running_browsers and not sql_aud.get("locked_profile_count"):
         warnings.append(f"browsers_currently_running ({', '.join(running_browsers)})")
 
+    # Surface non-blocking advisory notice when claude.ai returned expected Cloudflare JS challenge to Python headless probe
+    if isinstance(probes, dict) and "anthropic_edge_blocked" not in blockers:
+        anth_eps = probes.get("anthropic_endpoints")
+        anth_vals = list(anth_eps.values()) if isinstance(anth_eps, dict) else (anth_eps if isinstance(anth_eps, list) else [])
+        if any(isinstance(ep, dict) and ep.get("headless_challenge") and not ep.get("blocked") for ep in anth_vals):
+            warnings.append(
+                "claude_web_headless_cf_challenge_verify_in_browser (expected for Python TLS; confirm https://claude.ai loads in your isolated browser)"
+            )
+
     ready = len(blockers) == 0
     bound_info = None
     if ready and bind_active_slot and target_browser_slot and egress_hash:

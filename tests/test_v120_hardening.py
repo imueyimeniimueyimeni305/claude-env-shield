@@ -162,14 +162,15 @@ def test_v120_preflight_ces_slot_webstorage_tz_env_none_mode_and_stopped_wsl(
     assert dns_skip["direct_udp53_reached"] is False
     assert "skip_clash" in dns_skip["status"]
 
-    # 2. Anthropic endpoint: ANY unreachable endpoint penalizes; 403 without cf-ray is blocked!
+    # 2. Anthropic endpoint: ANY unreachable endpoint penalizes; 403 without cf-mitigated: challenge is hard-blocked!
     monkeypatch.setattr(
         probes,
         "_http_request_via_proxy",
-        lambda proxy, url, method="HEAD", timeout=8.0: (403, {}, ""),
+        lambda proxy, url, method="GET", timeout=8.0, max_bytes=8192: (403, {}, ""),
     )
     anth = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
     assert anth["claude_web"]["blocked"] is True
+    assert anth["claude_web"]["headless_challenge"] is False
     assert anth["api_anthropic"]["blocked"] is True
 
     # 3. macOS/Linux OS TZ check ignores process TZ env var (prevents macOS false green!)
@@ -500,3 +501,139 @@ def test_v120_firewall_script_invariants() -> None:
         if not ln.strip().startswith("#")
     )
     assert "refresh-tun did not find any matching TUN accept rule" in nft_sh
+
+
+def test_v121_route_d_anthropic_headless_challenge_vs_hard_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v1.2.1 Route D: Distinguish expected Python headless Cloudflare JS challenge on claude.ai from real IP/geo/WAF blocks."""
+    # Case 1: Clean US residential IP -> api.anthropic.com returns origin 404, claude.ai returns 403 + cf-mitigated: challenge
+    def _clean_res_http(proxy, url, method="GET", timeout=8.0, max_bytes=8192):
+        if "api.anthropic.com" in url:
+            return (404, {"x-ces-final-url": url}, '{"type":"error","error":{"type":"not_found_error"}}')
+        return (
+            403,
+            {"cf-mitigated": "challenge", "cf-ray": "abc123-LAX", "x-ces-final-url": url},
+            "<html><title>Just a moment...</title></html>",
+        )
+
+    monkeypatch.setattr(probes, "_http_request_via_proxy", _clean_res_http)
+    ep_clean = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
+    assert ep_clean["api_anthropic"]["blocked"] is False
+    assert ep_clean["api_anthropic"]["headless_challenge"] is False
+    assert ep_clean["claude_web"]["blocked"] is False
+    assert ep_clean["claude_web"]["headless_challenge"] is True
+    assert ep_clean["claude_web"]["note"] == "cloudflare_managed_challenge_expected_for_python_probe"
+
+    # End-to-end doctor + preflight: clean residential IP MUST score 100/A and preflight ready=True (with advisory warning)!
+    home = tmp_path / "clean_us_home"
+    home.mkdir()
+    privacy.apply_privacy_flags(home=home)
+    monkeypatch.setattr(env_check, "inspect_browsers", lambda *a, **kw: {"chrome": {"profiles": []}, "firefox": {"profiles": []}})
+    monkeypatch.setattr(
+        env_check,
+        "inspect_os_locale_and_timezone",
+        lambda *a, **kw: {"platform": "linux", "unix_iana_timezone": "America/Los_Angeles", "tz_name": ["PST", "PDT"]},
+    )
+    clean_probe_payload = {
+        "http_proxy_probe": {"ok": True, "egress_hash": "clean_us_la", "egress_subnet24_hash": "la24"},
+        "webrtc_udp_matches_proxy": True,
+        "direct_ipv6_probe": {"direct_ipv6_reached": False},
+        "egress_metadata": {
+            "ok": True,
+            "country_code": "US",
+            "iana_timezone": "America/Los_Angeles",
+            "network_type": "isp_or_residential",
+        },
+        "anthropic_endpoints": ep_clean,
+        "dns_leak_probe": {"direct_udp53_reached": False},
+        "quic_udp443_probe": {"quic_udp443_reached": False},
+    }
+    doc = env_check.run_doctor(
+        expected_tz_substring="America/Los_Angeles",
+        skip_clash=True,
+        skip_firewall=True,
+        home=home,
+        platform_name="linux",
+        probe_override=clean_probe_payload,
+    )
+    assert doc["health"]["score"] == 100
+    assert doc["health"]["grade"] == "A"
+    assert "anthropic_edge_blocked" not in doc["findings"]
+    assert any("cf-mitigated: challenge" in n for n in doc["notes"])
+
+    pf = ban_ledger.run_preflight_gate(
+        proxy_url="direct",
+        proxy_mode="vpn",
+        firewall_mode="advisory",
+        target_browser_slot="slot-us-clean",
+        skip_clash=True,
+        home=home,
+        platform_name="linux",
+        probe_override=clean_probe_payload,
+    )
+    assert pf["ready"] is True
+    assert any("claude_web_headless_cf_challenge_verify_in_browser" in w for w in pf["warnings"])
+
+    # Case 2: claude.ai 403 WITH cf-mitigated: challenge BUT body has WAF Error 1020 -> STILL HARD BLOCKED!
+    monkeypatch.setattr(
+        probes,
+        "_http_request_via_proxy",
+        lambda proxy, url, method="GET", timeout=8.0, max_bytes=8192: (
+            (404, {"x-ces-final-url": url}, "")
+            if "api.anthropic.com" in url
+            else (403, {"cf-mitigated": "challenge", "x-ces-final-url": url}, "Access denied | Error code: 1020")
+        ),
+    )
+    ep_1020 = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
+    assert ep_1020["claude_web"]["blocked"] is True
+    assert ep_1020["claude_web"]["headless_challenge"] is False
+
+    # Case 3: claude.ai redirects to /unavailable (geo block even with HTTP 200!) -> HARD BLOCKED!
+    monkeypatch.setattr(
+        probes,
+        "_http_request_via_proxy",
+        lambda proxy, url, method="GET", timeout=8.0, max_bytes=8192: (
+            (404, {"x-ces-final-url": url}, "")
+            if "api.anthropic.com" in url
+            else (200, {"x-ces-final-url": "https://claude.ai/unavailable"}, "<html>App unavailable</html>")
+        ),
+    )
+    ep_geo = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
+    assert ep_geo["claude_web"]["blocked"] is True
+
+    # Case 4: api.anthropic.com 403 (even with cf-mitigated header) -> ALWAYS HARD BLOCKED (-25 & ready=False)!
+    monkeypatch.setattr(
+        probes,
+        "_http_request_via_proxy",
+        lambda proxy, url, method="GET", timeout=8.0, max_bytes=8192: (
+            (403, {"cf-mitigated": "challenge", "x-ces-final-url": url}, "")
+            if "api.anthropic.com" in url
+            else (403, {"cf-mitigated": "challenge", "x-ces-final-url": url}, "<html>Just a moment...</html>")
+        ),
+    )
+    ep_api_block = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
+    assert ep_api_block["api_anthropic"]["blocked"] is True
+    assert ep_api_block["api_anthropic"]["headless_challenge"] is False
+    pf_api_block = ban_ledger.run_preflight_gate(
+        proxy_url="direct",
+        proxy_mode="vpn",
+        firewall_mode="advisory",
+        target_browser_slot="slot-us-clean",
+        skip_clash=True,
+        home=home,
+        platform_name="linux",
+        probe_override={**clean_probe_payload, "anthropic_endpoints": ep_api_block},
+    )
+    assert pf_api_block["ready"] is False
+    assert "anthropic_edge_blocked" in pf_api_block["blockers"]
+
+    # Case 5: HTTP 451 legal/region block on claude.ai -> HARD BLOCKED!
+    monkeypatch.setattr(
+        probes,
+        "_http_request_via_proxy",
+        lambda proxy, url, method="GET", timeout=8.0, max_bytes=8192: (451, {"x-ces-final-url": url}, ""),
+    )
+    ep_451 = probes.probe_anthropic_endpoints("http://127.0.0.1:7898")
+    assert ep_451["claude_web"]["blocked"] is True
+    assert ep_451["api_anthropic"]["blocked"] is True

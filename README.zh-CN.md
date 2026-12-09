@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.2.0）
+# claude-env-shield（中文说明 · v1.2.1）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@
 
 ---
 
-## `v1.2.0` 全景能力矩阵
+## `v1.2.1` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -24,7 +24,7 @@
 | **3. 全渠道深度卸载与浏览器 SQLite 精准清理** | 覆盖 Native/npm/bun/winget/Windows MSIX Appx（`Claude_*`）/brew（`claude`+`claude-code`）；支持 `CLAUDE_CONFIG_DIR` 与 `node`/`bun` 包装进程识别；IDE 扩展 + `globalStorage` + VS Code/Cursor/Windsurf `state.vscdb` 外科级密钥擦除；Chromium 115+ `WebStorage` 桶、HSTS/Local Storage/Service Worker（`--purge-deep-browser-caches`）、Stripe/Cloudflare 反欺诈域（`--include-antifraud-domains`）、Firefox/Chrome/Edge/Brave/Vivaldi/Opera/Arc/`~/.ces-browser-profiles`；Win32 `CredEnumerateW` + macOS Keychain + Linux `secret-tool` | `ces uninstall --apply`、`ces browser clean-cookies --include-antifraud-domains --apply`、`ces browser delete-slot <槽位> --apply` |
 | **4. 解耦式备份清理与官方遥测关闭** | 默认纯只读审计；检测运行中的 Claude 进程并拒绝自清；`~/.claude.json` 字段级精准擦除（`userID`/`machineID`/`anonymousId`/`oauthAccount`）；清理 `.credentials.json`、`ant-did`、`statsig`、`telemetry`、代理日志与 Chrome/Edge `NativeMessagingHosts`；**先写 SHA-256 备份 + 进系统回收站**并支持一键 `restore`（绝不碰代码/Skills/Hooks/MCP/SSH） | `ces audit`、`ces clean --apply`、`ces restore`、`ces privacy audit`、`ces privacy apply` |
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
-| **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台的修复命令；Clash 启动配置 / 合成配置 / 在线内核三方漂移对比；纯 Python RFC 5389 STUN UDP 与 HTTP 代理（或透明 VPN 直连）出口 SHA-256 哈希一致性验证；脱敏 ASN 与归属地区/时区比对；Anthropic 边缘可达性检测；**401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
+| **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台的修复命令；Clash 启动配置 / 合成配置 / 在线内核三方漂移对比；纯 Python RFC 5389 STUN UDP 与 HTTP 代理（或透明 VPN 直连）出口 SHA-256 哈希一致性验证；脱敏 ASN 与归属地区/时区比对；语义级 Anthropic 边缘探测（精准区分真 `api.anthropic.com` 403/451、地区封禁与 WAF 1020 硬拒绝 vs Python 无头探针触发的 `claude.ai` 常规 `cf-mitigated: challenge`，消除干净住宅 IP 误扣 25 分假红）；**401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
 | **7. Clash 零重启热加固 + 可选按需直连白名单** | 自动定位活动 JS 覆写脚本与 YAML，备份后幂等注入 Fail-Closed 参数与精确 `PROCESS-PATH` 直连规则（兼容单跳与中转链式拓扑），`node --check` 校验后经内核 API 零重启热重载；可选按需开启常用软件直连预设（`slack`/`discord`/`zoom`/`teams`/`telegram`/`rustdesk`/`anydesk`/`wechat`/`todesk`/`sunlogin`/`qq`/`dingtalk`/`feishu`，默认不开启），自动锁定 SHA-256 并通过 `SYSTEM` 守护任务学习精确 `/32`+端口+协议 | `ces clash-harden --apply`、`ces app-direct init --presets <预设列表> --policy <路径>`、`scripts/windows/replicate-protection.ps1` |
 | **8. 跨平台断网防绕过 + 故障压测 + 本地 Web 控制台** | Windows 一键自动发现部署（`replicate-protection.ps1`）+ IPv6/IPv4 Kill-Switch（CIDR 精确扣减、三配置默认阻断、TUN GUID/NetLuid 跨重启校验、Hyper-V/WSL 锁死、死手回滚看门狗）+ **WFP Event 5157 故障压测**；**macOS `pf`** 与 **Linux `nftables`**（支持 `--from-guard-plan` 自动读首跳与 SSH 防误断）；仅监听 `127.0.0.1` 的零依赖暗色 Web 面板与 AI Agent Skill | `ces guard-plan`、`scripts/windows/replicate-protection.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
 

@@ -849,12 +849,17 @@ def run_doctor(
             for ep in anth_rows
             if isinstance(ep, dict) and ep.get("blocked")
         ]
+        challenged_anth = [
+            str(ep.get("url") or "claude.ai")
+            for ep in anth_rows
+            if isinstance(ep, dict) and ep.get("headless_challenge") and not ep.get("blocked")
+        ]
         if blocked_anth:
             penalize(
                 "anthropic_edge_blocked",
                 25,
-                f"Anthropic edge returned HTTP 403/451 block on current exit IP ({', '.join(blocked_anth)}).",
-                "Your current exit IP is likely challenged or blocked by Cloudflare/Anthropic; rotate to a clean residential IP.",
+                f"Anthropic edge returned hard HTTP 403/451 or region block on current exit IP ({', '.join(blocked_anth)}).",
+                "Your current exit IP is hard-blocked or region-restricted by Cloudflare/Anthropic; rotate to a clean residential IP.",
             )
         elif anth_rows and any(isinstance(ep, dict) and not ep.get("reachable") for ep in anth_rows):
             unreachable = [
@@ -868,6 +873,18 @@ def run_doctor(
                 f"Anthropic endpoint(s) unreachable through current proxy/egress ({', '.join(unreachable)}).",
                 "Verify your proxy exit connectivity and upstream node stability before creating or logging into an account.",
             )
+        elif challenged_anth:
+            if isinstance(meta, dict) and meta.get("network_type") == "datacenter_suspected":
+                report["notes"].append(
+                    "claude.ai returned Cloudflare managed challenge while egress ASN looks datacenter/cloud; "
+                    "real browsers may encounter repeated Turnstile loops — prefer a clean residential ISP IP."
+                )
+            else:
+                report["notes"].append(
+                    "claude.ai returned Cloudflare managed JS challenge (cf-mitigated: challenge) to the Python headless probe "
+                    "(expected for non-browser TLS fingerprints even on clean residential IPs), while api.anthropic.com responded cleanly. "
+                    "Verify https://claude.ai renders normally in your isolated native browser."
+                )
 
         dns_leak = probe_res.get("dns_leak_probe") or {}
         if dns_leak.get("direct_udp53_reached"):

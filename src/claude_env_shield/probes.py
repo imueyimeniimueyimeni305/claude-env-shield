@@ -264,7 +264,9 @@ def _http_request_via_proxy(
                 if status == 303 and cur_method not in ("GET", "HEAD"):
                     cur_method = "GET"
                 continue
+            hdrs["x-ces-final-url"] = current_url
             return status, hdrs, body
+        hdrs["x-ces-final-url"] = current_url
         return status, hdrs, body
 
     opener = _build_proxy_opener(cleaned)
@@ -272,11 +274,19 @@ def _http_request_via_proxy(
     try:
         with opener.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            hdrs["x-ces-final-url"] = str(resp.geturl() or target_url)
             body = resp.read(max_bytes).decode("utf-8", errors="replace") if method != "HEAD" else ""
             return int(resp.status), hdrs, body
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return int(exc.code), hdrs, ""
+        hdrs["x-ces-final-url"] = str(exc.geturl() or target_url)
+        err_body = ""
+        if method != "HEAD":
+            try:
+                err_body = exc.read(max_bytes).decode("utf-8", errors="replace")
+            except Exception:
+                err_body = ""
+        return int(exc.code), hdrs, err_body
 
 
 def probe_http_proxy_egress(
@@ -407,12 +417,33 @@ def probe_egress_metadata(
     return {"ok": False, "status": "lookup_unsuccessful"}
 
 
+_ANTHROPIC_HARD_BLOCK_MARKERS = (
+    "error code: 1020",
+    "error 1020",
+    "you have been blocked",
+    "access denied",
+    "not available in your country",
+    "not available in your region",
+    "region is not supported",
+    "app unavailable",
+)
+
+
 def probe_anthropic_endpoints(
     proxy_url: Optional[str],
     *,
     timeout: float = 8.0,
 ) -> Dict[str, Any]:
-    """Check HTTPS reachability & Cloudflare/region block status of api.anthropic.com & claude.ai (no auth sent)."""
+    """Check HTTPS reachability & hard block vs headless Cloudflare JS challenge on api.anthropic.com & claude.ai.
+
+    v1.2.1 Route-D semantics (single bounded 8 KB GET per endpoint, zero cookies/auth, never retries challenges):
+      - `api.anthropic.com`: API endpoint (serves CLI/SDK/Python traffic without browser JS challenge);
+        HTTP 403 or 451 is ALWAYS a hard IP/region block (`blocked=True`).
+      - `claude.ai`: Cloudflare-fronted Web UI; Python OpenSSL TLS routinely triggers `HTTP 403` +
+        `cf-mitigated: challenge` even on spotless residential IPs. Distinguish that expected
+        `headless_challenge=True` (`blocked=False`) from real hard denials (`451`, `/unavailable` redirect,
+        `1020`/`you have been blocked`/`access denied` body, or non-challenge `403`).
+    """
     targets = {
         "api_anthropic": "https://api.anthropic.com/",
         "claude_web": "https://claude.ai/",
@@ -420,22 +451,52 @@ def probe_anthropic_endpoints(
     results: Dict[str, Any] = {}
     for key, url in targets.items():
         try:
-            status, hdrs, _ = _http_request_via_proxy(proxy_url, url, method="HEAD", timeout=timeout)
+            status, hdrs, body = _http_request_via_proxy(
+                proxy_url, url, method="GET", timeout=timeout, max_bytes=8192
+            )
             cf_mitigated = str(hdrs.get("cf-mitigated") or "").lower()
-            is_region_or_waf_block = status in (403, 451)
+            final_url = str(hdrs.get("x-ces-final-url") or hdrs.get("location") or url).lower()
+            body_low = (body or "").lower()
+            geo_redirect_blocked = "/unavailable" in final_url or "/unsupported" in final_url
+            body_hard_blocked = any(marker in body_low for marker in _ANTHROPIC_HARD_BLOCK_MARKERS)
+
+            is_cf_managed_challenge = (
+                key == "claude_web"
+                and status == 403
+                and "challenge" in cf_mitigated
+                and not geo_redirect_blocked
+                and not body_hard_blocked
+            )
+            is_hard_block = (
+                status == 451
+                or geo_redirect_blocked
+                or body_hard_blocked
+                or (key == "api_anthropic" and status == 403)
+                or (key == "claude_web" and status == 403 and not is_cf_managed_challenge)
+            )
             results[key] = {
                 "url": url,
                 "reachable": True,
                 "http_status": status,
-                "blocked": is_region_or_waf_block,
+                "blocked": is_hard_block,
+                "headless_challenge": is_cf_managed_challenge,
                 "cf_mitigated": cf_mitigated or None,
-                "note": "blocked_or_challenged" if is_region_or_waf_block else "edge_responded",
+                "note": (
+                    "hard_blocked_or_region_restricted"
+                    if is_hard_block
+                    else (
+                        "cloudflare_managed_challenge_expected_for_python_probe"
+                        if is_cf_managed_challenge
+                        else "edge_responded"
+                    )
+                ),
             }
         except Exception as exc:
             info = classify_socket_error(exc)
             info["url"] = url
             info["reachable"] = False
             info["blocked"] = False
+            info["headless_challenge"] = False
             results[key] = info
     return results
 
