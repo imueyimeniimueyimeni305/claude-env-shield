@@ -135,10 +135,15 @@ def prepare_isolated_profile(
             "browser": {"signin": {"allowed_on_next_startup": False}},
             "credentials_enable_service": False,
             "autofill": {"profile_enabled": False, "credit_card_enabled": False},
+            "profile": {
+                "default_content_setting_values": {
+                    "geolocation": 2,
+                }
+            },
         }
         atomic_write_text(pref_file, json.dumps(seed, indent=2) + "\n")
     else:
-        # Enforce language & anti-leak prefs even on pre-existing slots without wiping bookmarks/extensions
+        # Enforce language, anti-leak & block-all geolocation prefs even on pre-existing slots
         try:
             existing = json.loads(pref_file.read_text(encoding="utf-8-sig"))
             if isinstance(existing, dict):
@@ -154,6 +159,25 @@ def prepare_isolated_profile(
                 if existing.get("credentials_enable_service") is not False:
                     existing["credentials_enable_service"] = False
                     changed = True
+                prof = existing.setdefault("profile", {})
+                if isinstance(prof, dict):
+                    dcsv = prof.setdefault("default_content_setting_values", {})
+                    if isinstance(dcsv, dict) and dcsv.get("geolocation") != 2:
+                        dcsv["geolocation"] = 2
+                        changed = True
+                    cs = prof.get("content_settings")
+                    if isinstance(cs, dict):
+                        excs = cs.get("exceptions")
+                        if isinstance(excs, dict) and isinstance(excs.get("geolocation"), dict):
+                            geo_exc = excs["geolocation"]
+                            for origin_key in list(geo_exc.keys()):
+                                low_k = str(origin_key).lower()
+                                if any(
+                                    dom in low_k
+                                    for dom in ("claude.ai", "anthropic.com", "claude.com", "stripe.com", "cloudflare.com")
+                                ):
+                                    geo_exc.pop(origin_key, None)
+                                    changed = True
                 if changed:
                     atomic_write_text(pref_file, json.dumps(existing, indent=2) + "\n")
         except Exception:

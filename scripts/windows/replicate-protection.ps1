@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Zero-manual-step Windows replication bootstrapper for claude-env-shield (v1.2.2).
+  Zero-manual-step Windows replication bootstrapper for claude-env-shield (v1.2.3).
 
 .DESCRIPTION
   Replicates the full defense-in-depth protection stack onto any Windows PC in
@@ -82,7 +82,11 @@ param(
 
     [switch]$NoAutoProtectRemoteControl,
 
-    [switch]$AutoCommit
+    [switch]$AutoCommit,
+
+    [switch]$KeepLocationServices,
+
+    [switch]$AutoIncludeDetectedDomesticApps
 )
 
 $ErrorActionPreference = 'Stop'
@@ -229,6 +233,36 @@ $savedPresets = if ($resolved.app_direct_presets) { @($resolved.app_direct_prese
 $savedExtras = if ($resolved.app_direct_extra_exes) { @($resolved.app_direct_extra_exes) } else { @() }
 $effectivePresets = Merge-UniqueTokens $savedPresets @($AppDirectPresets)
 $effectiveExtraExes = Merge-UniqueTokens $savedExtras $ExtraAppDirectExes
+
+# Option A: Surface installed domestic apps that are not yet pinned in App-Direct
+$domAudit = $initData.domestic_apps_audit
+if ($domAudit -and $domAudit.uncovered_presets) {
+    $effLower = @($effectivePresets | ForEach-Object { $_.ToLowerInvariant() })
+    $stillUncovered = @($domAudit.uncovered_presets | Where-Object { $effLower -notcontains ([string]$_).ToLowerInvariant() })
+    if ($stillUncovered.Count -gt 0 -and ($effLower -notcontains 'china-apps')) {
+        if ($AutoIncludeDetectedDomesticApps) {
+            Write-Host ('[CES] Auto-including detected installed domestic apps into App-Direct: ' + ($stillUncovered -join ', ')) -ForegroundColor Cyan
+            $effectivePresets = Merge-UniqueTokens $effectivePresets $stillUncovered
+        } else {
+            Write-Host ('[CES] REMINDER (Domestic Apps): Detected installed domestic app(s) NOT yet configured for App-Direct: ' + ($stillUncovered -join ', ')) -ForegroundColor Yellow
+            Write-Host ('[CES]   To route them DIRECT (off your residential Claude exit), run: ' + $domAudit.recommended_command) -ForegroundColor Yellow
+            Write-Host '[CES]   Or re-run this script with -AutoIncludeDetectedDomesticApps (or -AppDirectPresets "cn-common" / "china-apps").' -ForegroundColor Yellow
+        }
+    }
+}
+
+# Option B: Warn on active TUN-conflicting game/network accelerators and domestic/embedded browsers
+$confAudit = $initData.conflicting_apps_audit
+if ($confAudit) {
+    $runAccels = if ($confAudit.running_accelerators) { @($confAudit.running_accelerators) } else { @() }
+    if ($runAccels.Count -gt 0) {
+        Write-Warning ('Running network/game accelerator(s) detected (' + ($runAccels -join ', ') + '). Close them to prevent Clash TUN/DNS conflicts and IP leaks!')
+    }
+    $runDomBr = if ($confAudit.running_domestic_browsers) { @($confAudit.running_domestic_browsers) } else { @() }
+    if ($runDomBr.Count -gt 0) {
+        Write-Host ('[CES] REMINDER (Browser Isolation): Domestic/embedded browser(s) running (' + ($runDomBr -join ', ') + '). NEVER open claude.ai inside them; use `ces browser launch --slot <name>`.') -ForegroundColor Yellow
+    }
+}
 
 $remoteInfo = Find-RunningRemoteControl
 $effectiveIncludeRdp = [bool]$IncludeRdpManagement
@@ -445,11 +479,19 @@ if ($TargetGeoId -gt 0) {
     Write-Host ('[CES] Aligning Windows home location GeoId to ' + $TargetGeoId + ' ...') -ForegroundColor Cyan
     Set-WinHomeLocation -GeoId $TargetGeoId
 }
+$locInfo = $initData.location_services
+if (-not $KeepLocationServices) {
+    if ($locInfo -and $locInfo.available -and $locInfo.location_enabled) {
+        Invoke-Checked $PythonExe @('-m', 'claude_env_shield', 'privacy', 'disable-location', '--apply') 'Disabling Windows physical Location Services (prevents Wi-Fi BSSID coordinate leaks)'
+    } elseif ($locInfo -and $locInfo.available -and (-not $locInfo.location_enabled)) {
+        Write-Host '[CES] Verified Windows physical Location Services is already OFF.' -ForegroundColor Green
+    }
+}
 $privArgs = @('-m', 'claude_env_shield', 'privacy', 'apply')
 if ($ProxyUrl -and $ProxyUrl -ne 'direct') {
     $privArgs += @('--proxy-url', $ProxyUrl)
 }
-Invoke-Checked $PythonExe $privArgs 'Applying Claude Code privacy & dedicated proxy settings'
+Invoke-Checked $PythonExe $privArgs 'Applying Claude Code privacy, directory isolation (permissions.deny) & dedicated proxy settings'
 
 # Step 6: Apply IPv6 + IPv4 fail-closed kill-switches with watchdogs (fully idempotent on re-run!)
 if (-not $SkipFirewall) {

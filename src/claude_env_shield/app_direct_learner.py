@@ -267,6 +267,238 @@ def detect_running_remote_control_presets() -> Dict[str, Any]:
     }
 
 
+# Domestic app preset keys scanned for Option A (remind user to pin to App-Direct rather than routing via residential exit)
+DOMESTIC_APP_PRESET_NAMES: Tuple[str, ...] = (
+    "uuremote",
+    "todesk",
+    "sunlogin",
+    "wechat",
+    "wecom",
+    "qq",
+    "dingtalk",
+    "feishu",
+    "wemeet",
+    "wps",
+    "baidunetdisk",
+    "aliyundrive",
+    "cloudmusic",
+)
+
+# Option B: Network/game accelerators that inject TUN/LSP hooks and conflict with Clash TUN routing
+CONFLICTING_NETWORK_ACCELERATORS = frozenset(
+    {
+        "uu.exe",
+        "uu_launcher.exe",
+        "uubooster.exe",
+        "leigod.exe",
+        "leigod_launcher.exe",
+        "nn.exe",
+        "biubiu.exe",
+        "qiyou.exe",
+        "xunyou.exe",
+        "xunyou_accelerator.exe",
+        "tapbooster.exe",
+        "tencentaccelerator.exe",
+        "qmproxyaccel.exe",
+    }
+)
+
+# Option B: Domestic & embedded browsers that MUST NEVER be used to access claude.ai / Anthropic
+DOMESTIC_BROWSERS_FORBIDDEN_FOR_CLAUDE = frozenset(
+    {
+        "360chrome.exe",
+        "360se.exe",
+        "qqbrowser.exe",
+        "sogouexplorer.exe",
+        "quark.exe",
+        "ucbrowser.exe",
+        "2345explorer.exe",
+        "baidubrowser.exe",
+        "wechatappex.exe",
+    }
+)
+
+# Option B: Advisory security suites that may hook SSL/WFP/proxy traffic
+DOMESTIC_SECURITY_SUITES = frozenset(
+    {
+        "360tray.exe",
+        "360safe.exe",
+        "qqpctray.exe",
+        "hipstray.exe",
+        "kxetray.exe",
+    }
+)
+
+
+def audit_installed_domestic_apps(
+    *,
+    configured_presets: Sequence[str] = (),
+    configured_extra_exes: Sequence[str] = (),
+    search_roots: Optional[Sequence[Path]] = None,
+    include_running_processes: bool = True,
+) -> Dict[str, Any]:
+    """Scan installed domestic desktop apps and highlight any not yet covered by App-Direct presets."""
+    exe_to_preset: Dict[str, str] = {}
+    all_domestic_exes: List[str] = []
+    for preset in DOMESTIC_APP_PRESET_NAMES:
+        for exe in APP_DIRECT_PRESETS.get(preset, ()):
+            low = exe.lower()
+            exe_to_preset[low] = preset
+            if exe not in all_domestic_exes:
+                all_domestic_exes.append(exe)
+
+    covered_exes: set[str] = set()
+    try:
+        covered_exes = {n.lower() for n in resolve_preset_process_names(configured_presets, configured_extra_exes)}
+    except ValueError:
+        for raw in configured_extra_exes:
+            if str(raw).strip():
+                covered_exes.add(str(raw).strip().lower())
+
+    discovered = discover_installed_binaries(
+        all_domestic_exes,
+        search_roots=search_roots,
+        include_running_processes=include_running_processes,
+    )
+
+    installed_presets_set: set[str] = set()
+    covered_presets_set: set[str] = set()
+    uncovered_presets_set: set[str] = set()
+    uncovered_binaries: List[Dict[str, str]] = []
+
+    for tb in discovered:
+        low = tb.name.lower()
+        preset = exe_to_preset.get(low)
+        if not preset:
+            continue
+        installed_presets_set.add(preset)
+        if low in covered_exes:
+            covered_presets_set.add(preset)
+        else:
+            uncovered_presets_set.add(preset)
+            uncovered_binaries.append({"preset": preset, "name": tb.name, "full_path": tb.full_path})
+
+    installed_presets = sorted(installed_presets_set)
+    covered_presets = sorted(covered_presets_set)
+    uncovered_presets = sorted(uncovered_presets_set)
+
+    merged_recommended: List[str] = []
+    for tok in list(configured_presets) + uncovered_presets:
+        s = str(tok).strip().lower()
+        if s and s not in merged_recommended:
+            merged_recommended.append(s)
+
+    rec_cmd = (
+        f"ces config set app_direct_presets {','.join(merged_recommended)}"
+        if merged_recommended
+        else "ces config set app_direct_presets cn-common"
+    )
+    return {
+        "installed_presets": installed_presets,
+        "covered_presets": covered_presets,
+        "uncovered_presets": uncovered_presets,
+        "uncovered_count": len(uncovered_presets),
+        "uncovered_binaries": uncovered_binaries,
+        "needs_attention": len(uncovered_presets) > 0,
+        "recommended_presets": merged_recommended,
+        "recommended_command": rec_cmd,
+    }
+
+
+def _list_running_process_names() -> List[str]:
+    """Return unique currently running process basenames across Windows / POSIX."""
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                    "@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -Unique) | ConvertTo-Json -Compress",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            raw = proc.stdout.strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, str):
+                    return [parsed]
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x or "").strip()]
+        except Exception:
+            return []
+        return []
+    try:
+        proc = subprocess.run(["ps", "-eo", "comm="], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            return sorted({Path(ln.strip()).name for ln in proc.stdout.splitlines() if ln.strip()})
+    except Exception:
+        pass
+    return []
+
+
+def audit_conflicting_domestic_apps(
+    *,
+    running_process_names: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Detect active TUN/LSP-conflicting accelerators, domestic/embedded browsers, and security hooks."""
+    procs = list(running_process_names) if running_process_names is not None else _list_running_process_names()
+    accels: List[str] = []
+    browsers: List[str] = []
+    suites: List[str] = []
+    seen_a: set[str] = set()
+    seen_b: set[str] = set()
+    seen_s: set[str] = set()
+
+    for raw in procs:
+        name = str(raw or "").strip()
+        low = name.lower()
+        if not low:
+            continue
+        if low in CONFLICTING_NETWORK_ACCELERATORS and low not in seen_a:
+            seen_a.add(low)
+            accels.append(name)
+        if low in DOMESTIC_BROWSERS_FORBIDDEN_FOR_CLAUDE and low not in seen_b:
+            seen_b.add(low)
+            browsers.append(name)
+        if low in DOMESTIC_SECURITY_SUITES and low not in seen_s:
+            seen_s.add(low)
+            suites.append(name)
+
+    accels.sort(key=str.lower)
+    browsers.sort(key=str.lower)
+    suites.sort(key=str.lower)
+
+    warnings: List[str] = []
+    if accels:
+        warnings.append(
+            f"Running network/game accelerator(s) ({', '.join(accels)}) can conflict with Clash TUN/DNS and leak real IP; exit them before using Claude."
+        )
+    if browsers:
+        warnings.append(
+            f"Domestic or embedded browser(s) detected ({', '.join(browsers)}); NEVER open claude.ai or log in inside them — always use `ces browser launch --slot <name>`."
+        )
+    if suites:
+        warnings.append(
+            f"Domestic security suite(s) active ({', '.join(suites)}); verify they do not intercept HTTPS/proxy traffic or reset Clash TUN / Windows Firewall rules."
+        )
+
+    return {
+        "running_accelerators": accels,
+        "running_domestic_browsers": browsers,
+        "running_security_suites": suites,
+        "has_critical_conflict": len(accels) > 0,
+        "has_advisory_warning": len(browsers) > 0 or len(suites) > 0,
+        "warnings": warnings,
+    }
+
+
 def _extract_exe_from_commandline(raw_cmd: str) -> Optional[Path]:
     """Parse executable path from a Windows service PathName / DisplayIcon string."""
     s = (raw_cmd or "").strip()

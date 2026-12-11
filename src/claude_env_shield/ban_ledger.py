@@ -323,14 +323,19 @@ HUMAN_SIGN_OFF_CHECKLIST: Sequence[str] = (
     "Using a BRAND-NEW payment method (different card/BIN/billing name/Apple Pay/Google Pay & matching billing region — never a card previously declined or linked to a banned Stripe customer).",
     "Using a BRAND-NEW clean non-VoIP phone number for SMS verification.",
     "Revoked old OAuth sessions / logged out of all devices on any previous claude.ai account.",
+    "Confirmed OS physical Location Services are OFF and NEVER open claude.ai inside domestic/embedded browsers (WeChat, 360, QQ, Quark, Sogou).",
 )
 
-# Doctor finding codes that represent ADVISORY warnings (v1.1.0: strict firewall findings are HARD!)
+# Doctor finding codes that represent ADVISORY warnings (v1.2.3: location services & running game boosters are HARD!)
 _ADVISORY_DOCTOR_FINDINGS = frozenset(
     {
         "os_ui_or_system_locale_mismatch",
         "os_culture_mismatch",
         "telemetry_opt_out_incomplete",
+        "claude_permissions_deny_incomplete",
+        "domestic_apps_missing_app_direct",
+        "domestic_browsers_running",
+        "target_slot_geolocation_not_blocked",
         "datacenter_asn_suspected",
         "banned_egress_subnet24_reused",
         "webrtc_stun_unreachable",
@@ -364,6 +369,7 @@ def run_preflight_gate(
     skip_clash: bool = False,
     skip_firewall: bool = False,
     allow_tz_mismatch: bool = False,
+    allow_location_enabled: bool = False,
     allow_plaintext_backups: bool = False,
     ignore_stopped_wsl: bool = False,
     bind_active_slot: bool = False,
@@ -372,6 +378,11 @@ def run_preflight_gate(
     platform_name: Optional[str] = None,
     ledger_path: Optional[Path] = None,
     probe_override: Optional[Dict[str, Any]] = None,
+    configured_app_direct_presets: Optional[Sequence[str]] = None,
+    configured_app_direct_extra_exes: Optional[Sequence[str]] = None,
+    location_override: Optional[Dict[str, Any]] = None,
+    domestic_audit_override: Optional[Dict[str, Any]] = None,
+    conflict_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Hard pre-registration/pre-login readiness gate uniting local hygiene, firewall, probes & ban-ledger.
 
@@ -414,6 +425,11 @@ def run_preflight_gate(
         check_residues=True,
         ledger_path=ledger_path,
         probe_override=probe_override,
+        configured_app_direct_presets=configured_app_direct_presets,
+        configured_app_direct_extra_exes=configured_app_direct_extra_exes,
+        location_override=location_override,
+        domestic_audit_override=domestic_audit_override,
+        conflict_override=conflict_override,
     )
 
     aud = audit_environment(
@@ -631,6 +647,13 @@ def run_preflight_gate(
         if finding_code == "webrtc_udp_ip_mismatch_leak" and proxy_mode == "external-proxy" and (eff_skip_fw or eff_fw_mode == "advisory"):
             if "webrtc_udp_external_proxy_requires_browser_policy" not in warnings:
                 warnings.append("webrtc_udp_external_proxy_requires_browser_policy")
+            continue
+        if finding_code == "os_location_services_enabled":
+            if allow_location_enabled:
+                if finding_code not in warnings:
+                    warnings.append(finding_code)
+            elif finding_code not in blockers:
+                blockers.append(finding_code)
             continue
         if finding_code in _ADVISORY_DOCTOR_FINDINGS:
             if finding_code not in warnings:

@@ -55,7 +55,7 @@ def _syn_ip(a: int, b: int, c: int, d: int) -> str:
 
 
 def test_v122_version_and_domestic_remote_presets_and_denylist() -> None:
-    assert __version__ == "1.2.2"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 2, 2)
 
     # UU Remote (NetEase GameViewer) and core domestic presets exist
     assert "uuremote" in APP_DIRECT_PRESETS

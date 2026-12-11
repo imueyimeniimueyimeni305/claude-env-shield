@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.2.2."""
+"""Command-line interface for claude-env-shield v1.2.3."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ from .app_direct import (
 from .app_direct_learner import (
     APP_DIRECT_PRESETS,
     APP_DIRECT_PRESET_ALIASES,
+    audit_conflicting_domestic_apps,
+    audit_installed_domestic_apps,
     init_app_direct_policy,
     resolve_preset_process_names,
     run_learning_cycle,
@@ -49,7 +51,14 @@ from .identity import (
     switch_identity_slot,
 )
 from .models import VALID_CLEANUP_SCOPES
-from .privacy import apply_privacy_flags, audit_privacy_flags
+from .privacy import (
+    apply_claude_permissions_deny,
+    apply_privacy_flags,
+    audit_claude_permissions_deny,
+    audit_privacy_flags,
+    disable_os_location_services,
+    inspect_os_location_services,
+)
 from .probes import probe_egress_metadata, run_network_probes
 from .redaction import redact_structure
 from .sessions import list_sessions, prune_sessions
@@ -270,6 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--skip-clash", action="store_true", help="Skip Clash YAML validation (non-Clash users).")
     p_pre.add_argument("--skip-firewall", action="store_true", help="Skip OS kill-switch firewall validation.")
     p_pre.add_argument("--allow-tz-mismatch", action="store_true", help="Treat OS-vs-exit timezone mismatch as warning on Windows/macOS.")
+    p_pre.add_argument("--allow-location-enabled", action="store_true", help="Treat enabled OS Location Services as warning instead of blocker.")
     p_pre.add_argument("--allow-plaintext-backups", action="store_true", help="Treat unpurged ~/.ces-backups folders as warning instead of blocker.")
     p_pre.add_argument("--ignore-stopped-wsl", action="store_true", help="Treat stopped/unreachable WSL distros as warning instead of blocker.")
     p_pre.add_argument("--skip-probes", action="store_true")
@@ -381,12 +391,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
     p_sp.add_argument("--no-trash", action="store_true")
 
-    # privacy / telemetry opt-out
-    p_priv = sub.add_parser("privacy", help="Audit or apply official Claude Code telemetry opt-out flags.")
+    # privacy / telemetry opt-out / location disable / Claude permissions.deny isolation
+    p_priv = sub.add_parser("privacy", help="Audit or apply Claude Code telemetry opt-out, directory isolation, and OS location disable.")
     priv_sub = p_priv.add_subparsers(dest="priv_command", required=True)
-    priv_sub.add_parser("audit", help="Check whether official telemetry opt-out flags are active.")
-    p_priv_apply = priv_sub.add_parser("apply", help="Write official opt-out flags into ~/.claude/settings.json.")
+    priv_sub.add_parser("audit", help="Check official telemetry opt-out flags, permissions.deny isolation, and OS Location Services.")
+    p_priv_apply = priv_sub.add_parser("apply", help="Write official opt-out flags + permissions.deny directory isolation into ~/.claude/settings.json.")
     p_priv_apply.add_argument("--proxy-url", default=None, help="Optionally also pin HTTPS_PROXY/HTTP_PROXY in settings.json.")
+    p_priv_apply.add_argument("--no-isolate-dirs", action="store_true", help="Skip merging recommended permissions.deny directory isolation rules.")
+    p_priv_apply.add_argument("--extra-deny", action="append", default=[], help="Additional Claude Code permissions.deny rule(s) to merge (repeatable).")
+    p_priv_iso = priv_sub.add_parser("isolate-dirs", help="Audit or apply Claude Code permissions.deny rules blocking domestic app & sensitive directories.")
+    p_priv_iso.add_argument("--extra-deny", action="append", default=[], help="Additional permissions.deny rule(s) to add (repeatable).")
+    p_priv_iso.add_argument("--apply", action="store_true", help="Write merged permissions.deny rules into ~/.claude/settings.json.")
+    p_priv_loc = priv_sub.add_parser("disable-location", help="Check or disable OS physical Location Services (prevents Wi-Fi BSSID coordinate leaks).")
+    p_priv_loc.add_argument("--apply", action="store_true", help="Apply OS Location Services disable (Administrator PowerShell on Windows).")
 
     # OS timezone align & CLI inspector
     p_align = sub.add_parser("align", help="Preview or apply OS timezone alignment (explicit --tz or auto --from-proxy).")
@@ -446,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad_init.add_argument("--auto-detect-remote", action="store_true", help="Automatically include any currently running remote-control software.")
     p_ad_init.add_argument("--seed-from-runtime-yaml", default=None, help="Optional live Clash runtime YAML to pre-seed active TCP/UDP endpoints.")
     p_ad_init.add_argument("--policy", required=True, help="Output AppDirectPolicy JSON path.")
+    ad_sub.add_parser("audit", help="Scan installed domestic apps missing from App-Direct & detect conflicting accelerators/browsers.")
     p_ad_ver = ad_sub.add_parser("verify", help="Verify SHA-256 hashes of all pinned trusted binaries.")
     p_ad_ver.add_argument("--policy", required=True)
     p_ad_blk = ad_sub.add_parser("compute-blocks", help="Recompute physical-NIC block prefixes for policy.")
@@ -544,7 +562,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ctx["expected_tz"] = detected_meta["iana_timezone"]
                 if detected_meta.get("country_code") and not args.expected_lang:
                     ctx["expected_lang"] = recommended_lang_for_country(detected_meta["country_code"])
-        out_payload = {"resolved": ctx, "exit_metadata": detected_meta, "saved": False}
+        loc_status = inspect_os_location_services()
+        dom_audit = audit_installed_domestic_apps(
+            configured_presets=ctx.get("app_direct_presets") or [],
+            configured_extra_exes=ctx.get("app_direct_extra_exes") or [],
+        )
+        conflict_audit = audit_conflicting_domestic_apps()
+        out_payload = {
+            "resolved": ctx,
+            "exit_metadata": detected_meta,
+            "location_services": loc_status,
+            "domestic_apps_audit": dom_audit,
+            "conflicting_apps_audit": conflict_audit,
+            "saved": False,
+        }
         if args.save:
             savable = build_savable_init_config(
                 ctx,
@@ -612,6 +643,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             skip_clash=args.skip_clash,
             skip_firewall=args.skip_firewall or ctx["firewall_mode"] in ("off", "advisory"),
             check_residues=not args.skip_residue_check,
+            configured_app_direct_presets=ctx.get("app_direct_presets"),
+            configured_app_direct_extra_exes=ctx.get("app_direct_extra_exes"),
         )
         _print_json(report)
         return 0 if report.get("overall_ok") else 2
@@ -821,10 +854,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             skip_clash=args.skip_clash,
             skip_firewall=args.skip_firewall or ctx["firewall_mode"] == "off",
             allow_tz_mismatch=args.allow_tz_mismatch,
+            allow_location_enabled=args.allow_location_enabled,
             allow_plaintext_backups=args.allow_plaintext_backups,
             ignore_stopped_wsl=args.ignore_stopped_wsl,
             bind_active_slot=args.bind_slot,
             clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None,
+            configured_app_direct_presets=ctx.get("app_direct_presets"),
+            configured_app_direct_extra_exes=ctx.get("app_direct_extra_exes"),
         )
         _print_json(res)
         return 0 if res.get("ready") else 2
@@ -902,10 +938,29 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "privacy":
         if args.priv_command == "audit":
-            _print_json(audit_privacy_flags())
+            res = audit_privacy_flags()
+            res["location_services"] = inspect_os_location_services()
+            _print_json(res)
             return 0
         if args.priv_command == "apply":
-            _print_json(apply_privacy_flags(proxy_url=args.proxy_url))
+            _print_json(
+                apply_privacy_flags(
+                    proxy_url=args.proxy_url,
+                    include_deny_isolation=not args.no_isolate_dirs,
+                    extra_deny_rules=args.extra_deny,
+                )
+            )
+            return 0
+        if args.priv_command == "isolate-dirs":
+            if not args.apply:
+                res = audit_claude_permissions_deny()
+                res["note"] = "Dry-run only. Re-run with --apply to write permissions.deny rules into ~/.claude/settings.json."
+                _print_json(res)
+                return 0
+            _print_json(apply_claude_permissions_deny(extra_deny_rules=args.extra_deny))
+            return 0
+        if args.priv_command == "disable-location":
+            _print_json(disable_os_location_services(apply=args.apply))
             return 0
 
     if args.command == "align":
@@ -1022,6 +1077,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "app-direct":
+        if args.ad_command == "audit":
+            ctx = resolve_runtime_context()
+            dom = audit_installed_domestic_apps(
+                configured_presets=ctx.get("app_direct_presets") or [],
+                configured_extra_exes=ctx.get("app_direct_extra_exes") or [],
+            )
+            conf = audit_conflicting_domestic_apps()
+            _print_json({"domestic_apps": dom, "conflicting_apps": conf})
+            return 0
         if args.ad_command == "init":
             presets = [p.strip() for p in args.presets.split(",") if p.strip()]
             _print_json(

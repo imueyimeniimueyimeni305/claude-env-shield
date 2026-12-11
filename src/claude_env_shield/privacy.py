@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .backup import BackupTransaction, atomic_write_text
 
@@ -27,6 +27,331 @@ OFFICIAL_PRIVACY_ENV_FLAGS: Dict[str, str] = {
     "DISABLE_BUG_COMMAND": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
+
+# Cross-platform official Claude Code `permissions.deny` rules preventing Claude Code from
+# reading or modifying sensitive credential vaults, CES backups/state, browser profiles,
+# and domestic messaging/office/cloud-drive local data directories.
+DEFAULT_CLAUDE_DENY_PATHS: Tuple[str, ...] = (
+    # Core credentials & CES isolation state
+    "~/.ssh/**",
+    "~/.aws/**",
+    "~/.gnupg/**",
+    "~/.ces-backups/**",
+    "~/.ces-state/**",
+    "~/.ces-identities/**",
+    # Domestic messaging, office & cloud-drive local data (Windows / macOS / Linux)
+    "~/Documents/WeChat Files/**",
+    "~/Documents/Tencent Files/**",
+    "~/Documents/WXWork/**",
+    "~/Documents/DingTalk/**",
+    "~/Documents/Feishu/**",
+    "~/Documents/Lark/**",
+    "~/AppData/Roaming/Tencent/**",
+    "~/AppData/Local/Tencent/**",
+    "~/AppData/Roaming/WeChat/**",
+    "~/AppData/Roaming/DingTalk/**",
+    "~/AppData/Roaming/Feishu/**",
+    "~/AppData/Roaming/BaiduNetdisk/**",
+    "~/AppData/Roaming/aDrive/**",
+    "~/AppData/Roaming/Netease/**",
+    "~/AppData/Roaming/Kingsoft/**",
+    "~/Library/Containers/com.tencent.xinWeChat/**",
+    "~/Library/Containers/com.tencent.qq/**",
+    "~/Library/Containers/com.tencent.WeWorkMac/**",
+    # Host browser profiles (prevent cross-browser cookie/profile inspection)
+    "~/AppData/Local/Google/Chrome/User Data/**",
+    "~/AppData/Local/Microsoft/Edge/User Data/**",
+    "~/Library/Application Support/Google/Chrome/**",
+    "~/.config/google-chrome/**",
+)
+
+DEFAULT_CLAUDE_DENY_RULES: Tuple[str, ...] = tuple(
+    rule
+    for pattern in DEFAULT_CLAUDE_DENY_PATHS
+    for rule in (f"Read({pattern})", f"Edit({pattern})")
+)
+
+
+def audit_claude_permissions_deny(
+    *, home: Optional[Path] = None, env: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    """Audit ~/.claude/settings.json `permissions.deny` coverage for domestic & sensitive directories."""
+    from .cleanup import resolve_claude_config_dir
+
+    explicit_home = home is not None
+    home = home or Path.home()
+    env_map = env if env is not None else dict(os.environ)
+    claude_dir = resolve_claude_config_dir(home=home if explicit_home else None, env=env_map)
+    settings_path = claude_dir / "settings.json"
+
+    configured_deny: List[str] = []
+    if settings_path.is_file():
+        try:
+            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                perms = raw.get("permissions")
+                if isinstance(perms, dict) and isinstance(perms.get("deny"), list):
+                    configured_deny = [str(x).strip() for x in perms["deny"] if str(x).strip()]
+        except Exception:
+            pass
+
+    existing_set = set(configured_deny)
+    missing = [r for r in DEFAULT_CLAUDE_DENY_RULES if r not in existing_set]
+    return {
+        "settings_path": str(settings_path),
+        "all_isolated": len(missing) == 0,
+        "configured_deny_count": len(configured_deny),
+        "recommended_count": len(DEFAULT_CLAUDE_DENY_RULES),
+        "missing_count": len(missing),
+        "missing_rules": missing,
+    }
+
+
+def apply_claude_permissions_deny(
+    *,
+    home: Optional[Path] = None,
+    backup_root: Optional[Path] = None,
+    extra_deny_rules: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Backup ~/.claude/settings.json and merge default + custom `permissions.deny` rules non-destructively."""
+    from .cleanup import resolve_claude_config_dir
+
+    explicit_home = home is not None
+    home = home or Path.home()
+    claude_dir = resolve_claude_config_dir(home=home if explicit_home else None)
+    settings_path = claude_dir / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+
+    backup_dir: Optional[str] = None
+    existing: Dict[str, Any] = {}
+    if settings_path.is_file():
+        tx = BackupTransaction(backup_root or (home / ".ces-backups"), label="ces-privacy-deny-rules")
+        tx.snapshot_copy(settings_path, scope="telemetry", note="Pre-permissions-deny backup")
+        backup_dir = str(tx.run_dir)
+        try:
+            parsed = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except Exception:
+            existing = {}
+
+    perms = dict(existing.get("permissions") or {}) if isinstance(existing.get("permissions"), dict) else {}
+    cur_deny = [str(x).strip() for x in (perms.get("deny") or []) if str(x).strip()] if isinstance(perms.get("deny"), list) else []
+    added: List[str] = []
+    for rule in list(DEFAULT_CLAUDE_DENY_RULES) + [str(r).strip() for r in extra_deny_rules if str(r).strip()]:
+        if rule not in cur_deny:
+            cur_deny.append(rule)
+            added.append(rule)
+    perms["deny"] = cur_deny
+    existing["permissions"] = perms
+    atomic_write_text(settings_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+    return {
+        "applied": True,
+        "settings_path": str(settings_path),
+        "backup_dir": backup_dir,
+        "added_count": len(added),
+        "total_deny_rules": len(cur_deny),
+    }
+
+
+def inspect_os_location_services(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only inspection of OS physical Location Services (Windows / macOS / Linux)."""
+    plat = platform_name or sys.platform
+
+    if plat == "win32":
+        if sys.platform != "win32":
+            return {"available": False, "platform": "win32", "reason": "non_windows_host"}
+        import winreg
+
+        def _read_reg(hive: int, subkey: str, val_name: str) -> Any:
+            try:
+                with winreg.OpenKey(hive, subkey) as k:
+                    val, _ = winreg.QueryValueEx(k, val_name)
+                    return val
+            except OSError:
+                return None
+
+        machine_val = _read_reg(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            "Value",
+        )
+        user_val = _read_reg(
+            winreg.HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            "Value",
+        )
+        lfsvc_start = _read_reg(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\lfsvc",
+            "Start",
+        )
+        m_low = str(machine_val or "").strip().lower()
+        u_low = str(user_val or "").strip().lower()
+        # Windows Location Services is OFF if the machine master switch is Deny, OR user switch is Deny, OR lfsvc is Disabled (4)
+        disabled = (m_low == "deny") or (u_low == "deny") or (lfsvc_start == 4)
+        return {
+            "available": True,
+            "platform": "win32",
+            "location_enabled": not disabled,
+            "machine_consent": str(machine_val) if machine_val is not None else "(unset)",
+            "user_consent": str(user_val) if user_val is not None else "(unset)",
+            "lfsvc_start_type": int(lfsvc_start) if isinstance(lfsvc_start, int) else None,
+            "fix_hint": "Run `ces privacy disable-location --apply` in Administrator PowerShell (or turn off Location in Windows Settings -> Privacy & security -> Location).",
+        }
+
+    if plat == "darwin":
+        try:
+            proc = subprocess.run(
+                [
+                    "defaults",
+                    "read",
+                    "/var/db/locationd/Library/Preferences/ByHost/com.apple.locationd",
+                    "LocationServicesEnabled",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                val = proc.stdout.strip()
+                enabled = val in ("1", "true", "YES")
+                return {
+                    "available": True,
+                    "platform": "darwin",
+                    "location_enabled": enabled,
+                    "raw_value": val,
+                    "fix_hint": "Turn off Location Services in macOS System Settings -> Privacy & Security -> Location Services.",
+                }
+            return {
+                "available": False,
+                "platform": "darwin",
+                "unverified": True,
+                "reason": "locationd_pref_unreadable_without_root_or_fda",
+                "fix_hint": "Verify Location Services is OFF in macOS System Settings -> Privacy & Security -> Location Services.",
+            }
+        except Exception as exc:
+            return {"available": False, "platform": "darwin", "error_type": type(exc).__name__}
+
+    # Linux (geoclue service)
+    if shutil.which("systemctl"):
+        try:
+            proc = subprocess.run(
+                ["systemctl", "is-active", "geoclue.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            state = proc.stdout.strip().lower()
+            return {
+                "available": True,
+                "platform": plat,
+                "location_enabled": state == "active",
+                "geoclue_state": state or "inactive",
+                "fix_hint": "Run `sudo systemctl mask --now geoclue.service` to disable Linux geolocation.",
+            }
+        except Exception as exc:
+            return {"available": False, "platform": plat, "error_type": type(exc).__name__}
+    return {"available": False, "platform": plat, "reason": "no_location_service_manager"}
+
+
+def disable_os_location_services(*, apply: bool = False, platform_name: Optional[str] = None) -> Dict[str, Any]:
+    """Preview or disable OS physical Location Services to prevent Wi-Fi BSSID coordinate leaks."""
+    plat = platform_name or sys.platform
+
+    if plat == "win32":
+        ps_cmd = (
+            "New-Item -Path 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location' -Force | Out-Null; "
+            "Set-ItemProperty -Path 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location' -Name 'Value' -Value 'Deny' -Type String; "
+            "New-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location' -Force | Out-Null; "
+            "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location' -Name 'Value' -Value 'Deny' -Type String; "
+            "Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue; "
+            "Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue"
+        )
+        if not apply:
+            return {
+                "applied": False,
+                "dry_run": True,
+                "platform": "win32",
+                "requires_admin": True,
+                "command": ps_cmd,
+                "note": "Dry-run only. Re-run with --apply in Administrator PowerShell to disable Windows Location Services.",
+            }
+        if sys.platform != "win32":
+            raise RuntimeError("Cannot apply Windows location disable on a non-Windows host.")
+        import winreg
+
+        user_updated = False
+        machine_updated = False
+        service_disabled = False
+        warnings: List[str] = []
+        try:
+            with winreg.CreateKey(
+                winreg.HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            ) as k:
+                winreg.SetValueEx(k, "Value", 0, winreg.REG_SZ, "Deny")
+                user_updated = True
+        except OSError as exc:
+            warnings.append(f"HKCU location update failed: {exc}")
+
+        try:
+            with winreg.CreateKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            ) as k:
+                winreg.SetValueEx(k, "Value", 0, winreg.REG_SZ, "Deny")
+                machine_updated = True
+        except PermissionError:
+            warnings.append("Administrator privileges required to update HKLM location master switch and disable lfsvc.")
+        except OSError as exc:
+            warnings.append(f"HKLM location update failed: {exc}")
+
+        if machine_updated:
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue; "
+                        "Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                service_disabled = proc.returncode == 0
+            except Exception as exc:
+                warnings.append(f"Could not disable lfsvc service: {exc}")
+
+        return {
+            "applied": user_updated or machine_updated,
+            "platform": "win32",
+            "user_consent_denied": user_updated,
+            "machine_consent_denied": machine_updated,
+            "lfsvc_disabled": service_disabled,
+            "warnings": warnings,
+            "post_check": inspect_os_location_services(platform_name="win32"),
+        }
+
+    if plat == "darwin":
+        return {
+            "applied": False,
+            "platform": "darwin",
+            "manual_required": True,
+            "command": "open 'x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices'",
+            "note": "On modern macOS (SIP), disable Location Services in System Settings -> Privacy & Security -> Location Services.",
+        }
+
+    return {
+        "applied": False,
+        "platform": plat,
+        "requires_root": True,
+        "command": "sudo systemctl mask --now geoclue.service",
+        "note": "Run the command above with sudo to disable Linux geoclue location service.",
+    }
 
 
 def audit_privacy_flags(
@@ -69,6 +394,7 @@ def audit_privacy_flags(
         "all_enabled": len(missing) == 0,
         "missing_flags": missing,
         "flags": status,
+        "permissions_isolation": audit_claude_permissions_deny(home=home if explicit_home else None, env=env_map),
     }
 
 
@@ -77,8 +403,10 @@ def apply_privacy_flags(
     home: Optional[Path] = None,
     backup_root: Optional[Path] = None,
     proxy_url: Optional[str] = None,
+    include_deny_isolation: bool = True,
+    extra_deny_rules: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Backup ~/.claude/settings.json (honoring CLAUDE_CONFIG_DIR) and write official telemetry opt-out flags."""
+    """Backup ~/.claude/settings.json (honoring CLAUDE_CONFIG_DIR) and write official telemetry opt-out + directory isolation rules."""
     from .cleanup import resolve_claude_config_dir
 
     explicit_home = home is not None
@@ -109,6 +437,17 @@ def apply_privacy_flags(
         env_block.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
 
     existing["env"] = env_block
+    deny_added = 0
+    if include_deny_isolation:
+        perms = dict(existing.get("permissions") or {}) if isinstance(existing.get("permissions"), dict) else {}
+        cur_deny = [str(x).strip() for x in (perms.get("deny") or []) if str(x).strip()] if isinstance(perms.get("deny"), list) else []
+        for rule in list(DEFAULT_CLAUDE_DENY_RULES) + [str(r).strip() for r in extra_deny_rules if str(r).strip()]:
+            if rule not in cur_deny:
+                cur_deny.append(rule)
+                deny_added += 1
+        perms["deny"] = cur_deny
+        existing["permissions"] = perms
+
     atomic_write_text(settings_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     return {
         "applied": True,
@@ -116,6 +455,7 @@ def apply_privacy_flags(
         "backup_dir": backup_dir,
         "written_keys": sorted(OFFICIAL_PRIVACY_ENV_FLAGS.keys())
         + (["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"] if proxy_url else []),
+        "deny_rules_added": deny_added,
     }
 
 

@@ -9,14 +9,15 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .align import inspect_claude_cli
+from .app_direct_learner import audit_conflicting_domestic_apps, audit_installed_domestic_apps
 from .ban_ledger import check_ban_ledger_collisions
 from .browser_ops import default_browser_profiles_dir
 from .clash_client import default_clash_verge_dir, inspect_clash_runtime_state
 from .cleanup import audit_environment, platform_paths
-from .privacy import audit_privacy_flags
+from .privacy import audit_privacy_flags, inspect_os_location_services
 from .probes import run_network_probes
 from .redaction import redact_structure
 
@@ -316,6 +317,30 @@ def inspect_os_locale_and_timezone(platform_name: Optional[str] = None) -> Dict[
     return info
 
 
+def _extract_chromium_geolocation(prefs: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract default geolocation policy (2=Block, 1=Allow) and any allowed Claude/antifraud origins."""
+    prof = prefs.get("profile") if isinstance(prefs.get("profile"), dict) else {}
+    dcsv = prof.get("default_content_setting_values") if isinstance(prof.get("default_content_setting_values"), dict) else {}
+    geo_default = dcsv.get("geolocation")
+    allowed_claude_origins: List[str] = []
+    cs = prof.get("content_settings") if isinstance(prof.get("content_settings"), dict) else {}
+    excs = cs.get("exceptions") if isinstance(cs.get("exceptions"), dict) else {}
+    geo_exc = excs.get("geolocation") if isinstance(excs.get("geolocation"), dict) else {}
+    for origin_key, entry in geo_exc.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("setting") != 1:
+            continue
+        low_k = str(origin_key).lower()
+        if any(dom in low_k for dom in ("claude.ai", "anthropic.com", "claude.com", "stripe.com", "cloudflare.com")):
+            allowed_claude_origins.append(str(origin_key))
+    return {
+        "geolocation_default": geo_default,
+        "geolocation_blocked": geo_default == 2 and len(allowed_claude_origins) == 0,
+        "claude_geolocation_allowed_origins": sorted(allowed_claude_origins),
+    }
+
+
 def inspect_browsers(
     *,
     home: Optional[Path] = None,
@@ -351,12 +376,14 @@ def inspect_browsers(
             intl = prefs.get("intl") or {}
             accept_lang = str(intl.get("accept_languages") or "")
             selected_lang = str(intl.get("selected_languages") or "")
+            geo_info = _extract_chromium_geolocation(prefs)
             chrome_summary["profiles"].append(
                 {
                     "profile": sub.name,
                     "accept_languages": accept_lang or "(default)",
                     "selected_languages": selected_lang,
                     "has_zh": ("zh" in accept_lang.lower()) or ("zh" in selected_lang.lower()),
+                    **geo_info,
                 }
             )
 
@@ -399,6 +426,7 @@ def inspect_browsers(
                 sl = str(intl.get("selected_languages") or "")
                 slot_summary["accept_languages"] = al or "(default)"
                 slot_summary["has_zh"] = ("zh" in al.lower()) or ("zh" in sl.lower())
+                slot_summary.update(_extract_chromium_geolocation(sp))
             except Exception:
                 pass
 
@@ -445,6 +473,11 @@ def run_doctor(
     check_residues: bool = True,
     ledger_path: Optional[Path] = None,
     probe_override: Optional[Dict[str, Any]] = None,
+    configured_app_direct_presets: Optional[Sequence[str]] = None,
+    configured_app_direct_extra_exes: Optional[Sequence[str]] = None,
+    location_override: Optional[Dict[str, Any]] = None,
+    domestic_audit_override: Optional[Dict[str, Any]] = None,
+    conflict_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run a full read-only environment health, alignment, and 0-100 scoring check.
 
@@ -592,6 +625,40 @@ def run_doctor(
             f"Re-run `ces browser launch --slot <name> --lang {target_lang_hint}` or recreate the slot.",
         )
 
+    # Physical OS Location Services & Browser HTML5 Geolocation inspection
+    location_info: Dict[str, Any] = (
+        dict(location_override)
+        if location_override is not None
+        else (inspect_os_location_services(platform_name=plat) if home is None else {"available": False, "skipped_synthetic_home": True})
+    )
+    if location_info.get("available") and location_info.get("location_enabled"):
+        penalize(
+            "os_location_services_enabled",
+            10,
+            "OS physical Location Services is ENABLED (Wi-Fi BSSID scanning can leak true physical coordinates even behind a proxy).",
+            str(location_info.get("fix_hint") or "Run `ces privacy disable-location --apply` or disable OS Location Services."),
+        )
+
+    geo_allowed_origins: List[str] = []
+    for p_item in (browsers.get("chrome") or {}).get("profiles") or []:
+        geo_allowed_origins.extend(p_item.get("claude_geolocation_allowed_origins") or [])
+    if isinstance(tslot, dict):
+        geo_allowed_origins.extend(tslot.get("claude_geolocation_allowed_origins") or [])
+    if geo_allowed_origins:
+        penalize(
+            "browser_claude_geolocation_allowed",
+            10,
+            f"Browser profile explicitly allows HTML5 Geolocation on sensitive origin(s): {', '.join(sorted(set(geo_allowed_origins))[:4])}.",
+            "Revoke geolocation permissions or relaunch an isolated slot via `ces browser launch --slot <name>`.",
+        )
+    if isinstance(tslot, dict) and tslot.get("exists") and tslot.get("geolocation_default") is not None and tslot.get("geolocation_default") != 2:
+        penalize(
+            "target_slot_geolocation_not_blocked",
+            6,
+            f"Target isolated browser slot '{tslot.get('slot')}' does not enforce default geolocation=2 (Block).",
+            "Re-run `ces browser launch --slot <name>` to enforce block-all geolocation in Preferences.",
+        )
+
     ff_proxy_only = [
         p["profile"] for p in browsers["firefox"]["profiles"] if p.get("webrtc_proxy_only_true_in")
     ]
@@ -610,6 +677,68 @@ def run_doctor(
             f"Missing official Claude Code privacy flags: {', '.join(privacy.get('missing_flags', []))}.",
             "Run `ces privacy apply` to write opt-out flags into ~/.claude/settings.json.",
         )
+    perms_iso = privacy.get("permissions_isolation") or {}
+    if isinstance(perms_iso, dict) and not perms_iso.get("all_isolated"):
+        penalize(
+            "claude_permissions_deny_incomplete",
+            4,
+            f"Claude Code ~/.claude/settings.json is missing {perms_iso.get('missing_count', 0)} recommended permissions.deny directory isolation rule(s) (domestic app data / browser profiles / credentials).",
+            "Run `ces privacy apply` (or `ces privacy isolate-dirs --apply`) to isolate domestic & sensitive directories from Claude Code.",
+        )
+
+    # Option A: Installed domestic apps missing from App-Direct (Clash/Mihomo Windows hosts)
+    domestic_audit: Optional[Dict[str, Any]] = None
+    if domestic_audit_override is not None:
+        domestic_audit = dict(domestic_audit_override)
+    elif home is None and plat == "win32" and eff_mode in ("clash-verge", "mihomo") and not skip_clash:
+        eff_ad_presets = list(configured_app_direct_presets or ())
+        eff_ad_extras = list(configured_app_direct_extra_exes or ())
+        if configured_app_direct_presets is None:
+            try:
+                from .user_config import load_user_config
+
+                ucfg = load_user_config()
+                eff_ad_presets = list(ucfg.get("app_direct_presets") or [])
+                eff_ad_extras = list(ucfg.get("app_direct_extra_exes") or [])
+            except Exception:
+                pass
+        domestic_audit = audit_installed_domestic_apps(
+            configured_presets=eff_ad_presets,
+            configured_extra_exes=eff_ad_extras,
+        )
+    if isinstance(domestic_audit, dict) and domestic_audit.get("needs_attention"):
+        uncov = domestic_audit.get("uncovered_presets") or []
+        rec_cmd = str(domestic_audit.get("recommended_command") or "ces config set app_direct_presets cn-common")
+        penalize(
+            "domestic_apps_missing_app_direct",
+            5,
+            f"Installed domestic/remote app(s) ({', '.join(uncov)}) are not configured in app_direct_presets and may detour via overseas proxy or lose connectivity under fail-closed firewall.",
+            f"Run `{rec_cmd}` and re-run `scripts/windows/replicate-protection.ps1`.",
+        )
+
+    # Option B: Conflicting network accelerators & domestic/embedded browsers
+    conflict_audit: Optional[Dict[str, Any]] = None
+    if conflict_override is not None:
+        conflict_audit = dict(conflict_override)
+    elif home is None and plat == "win32":
+        conflict_audit = audit_conflicting_domestic_apps()
+    if isinstance(conflict_audit, dict):
+        run_accels = conflict_audit.get("running_accelerators") or []
+        if run_accels:
+            penalize(
+                "running_network_accelerators_detected",
+                12,
+                f"Active network/game accelerator(s) detected ({', '.join(run_accels)}); they can hijack Clash TUN/LSP routing and cause IP/DNS leaks.",
+                "Exit all game/network accelerators before using Clash TUN or Claude.",
+            )
+        run_dom_br = conflict_audit.get("running_domestic_browsers") or []
+        if run_dom_br:
+            penalize(
+                "domestic_browsers_running",
+                5,
+                f"Domestic or embedded browser(s) detected ({', '.join(run_dom_br)}); NEVER open claude.ai or log in inside them.",
+                "Always access Claude exclusively through an isolated native browser (`ces browser launch --slot <name>`).",
+            )
 
     for drift in clash_info.get("drift_findings", []):
         pts = 20 if ("direct_fallback" in drift or "tun_disabled" in drift or "mode_not_rule" in drift) else 12
@@ -702,8 +831,11 @@ def run_doctor(
         "proxy_mode": eff_mode,
         "proxy_url": eff_proxy_url,
         "os": os_info,
+        "location_services": location_info,
         "browsers": browsers,
         "privacy": privacy,
+        "domestic_apps_audit": domestic_audit,
+        "conflicting_apps_audit": conflict_audit,
         "claude_cli": cli_info,
         "clash": clash_info,
         "firewall_guard": fw_guard,
