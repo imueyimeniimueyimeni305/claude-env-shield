@@ -1,7 +1,7 @@
 @echo off
 setlocal
 REM Right-click this file and choose "Run as administrator" to deploy the unified
-REM claude-env-shield (v1.3.1) Windows protection standard (does NOT restart Clash
+REM claude-env-shield (v1.3.2) Windows protection standard (does NOT restart Clash
 REM and keeps DefaultOutboundAction=Allow so domestic apps & remote control work natively).
 
 net session >nul 2>&1
@@ -15,6 +15,7 @@ if %errorlevel% neq 0 (
 
 set "SCRIPT_DIR=%~dp0"
 set "REPO_ROOT=%SCRIPT_DIR%..\.."
+set "PYTHONPATH=%REPO_ROOT%\src;%PYTHONPATH%"
 set "PY_EXE=python"
 
 if exist "%REPO_ROOT%\.venv\Scripts\python.exe" (

@@ -207,49 +207,160 @@ def _run_ps(script: str, timeout: int = 12) -> str:
     return proc.stdout.strip()
 
 
+def _is_windows_admin() -> bool:
+    """Return True if the current Windows process has Administrator privileges."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
+def _parse_windows_fw_rule_value(raw_val: str) -> Dict[str, List[str]]:
+    """Parse pipe-delimited Windows Firewall registry rule value into lowercase key -> [values]."""
+    fields: Dict[str, List[str]] = {}
+    for part in str(raw_val or "").split("|"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        fields.setdefault(k.strip().lower(), []).append(v.strip())
+    return fields
+
+
+def _inspect_windows_firewall_registry_non_admin(
+    *, ipv6_rule_name: str = "CES-Block-Public-IPv6-Direct"
+) -> Dict[str, Any]:
+    """Read-only non-admin inspection of Windows Firewall profiles & rules via HKLM FirewallPolicy registry."""
+    import winreg
+
+    base = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
+    prof_enabled: List[bool] = []
+    prof_def_block: List[bool] = []
+    for prof in ("DomainProfile", "StandardProfile", "PublicProfile"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{base}\\{prof}") as pk:
+                try:
+                    en_val, _ = winreg.QueryValueEx(pk, "EnableFirewall")
+                    prof_enabled.append(int(en_val) == 1)
+                except OSError:
+                    prof_enabled.append(True)
+                try:
+                    def_out, _ = winreg.QueryValueEx(pk, "DefaultOutboundAction")
+                    prof_def_block.append(int(def_out) == 1)
+                except OSError:
+                    prof_def_block.append(False)
+        except OSError:
+            return {
+                "available": False,
+                "requires_admin": True,
+                "kernel_verified": False,
+                "reason": "firewall_profile_registry_unreadable",
+            }
+
+    all_profs_enabled = bool(prof_enabled) and all(prof_enabled)
+    legacy_def_block = bool(prof_def_block) and all(prof_def_block)
+
+    ipv6_block_active = False
+    claude_guard_block_count = 0
+    legacy_no_bypass = False
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{base}\\FirewallRules") as rk:
+            val_count = winreg.QueryInfoKey(rk)[1]
+            for i in range(val_count):
+                rname, rval, _ = winreg.EnumValue(rk, i)
+                fields = _parse_windows_fw_rule_value(str(rval))
+                is_active = any(v.upper() == "TRUE" for v in fields.get("active", ()))
+                is_out = any(v.upper() == "OUT" for v in fields.get("dir", ()))
+                is_block = any(v.upper() == "BLOCK" for v in fields.get("action", ()))
+                if not (is_active and is_out and is_block):
+                    continue
+                if rname == ipv6_rule_name or any(v.lower() == "2000::/3" for v in fields.get("ra6", ())):
+                    ipv6_block_active = True
+                if rname.startswith("CES-ClaudeGuard-Block-") and not rname.startswith("CES-ClaudeGuard-Block-LANDNS-"):
+                    claude_guard_block_count += 1
+                if rname == "CES-IPv4-Physical-NoBypass":
+                    legacy_no_bypass = True
+    except OSError:
+        return {
+            "available": False,
+            "requires_admin": True,
+            "kernel_verified": False,
+            "reason": "firewall_rules_registry_unreadable",
+        }
+
+    claude_guard_active = all_profs_enabled and claude_guard_block_count > 0
+    legacy_active = legacy_def_block and legacy_no_bypass
+    guard_mode = "claude-scoped" if claude_guard_active else ("legacy-host-block" if legacy_active else "none")
+    return {
+        "available": True,
+        "requires_admin": True,
+        "kernel_verified": False,
+        "detected_via": "persistent_registry_non_admin",
+        "guard_mode": guard_mode,
+        "all_profiles_enabled": all_profs_enabled,
+        "ipv6_block_active": ipv6_block_active,
+        "claude_guard_block_count": claude_guard_block_count,
+        "claude_guard_active": claude_guard_active,
+        "ipv4_default_outbound_block": legacy_def_block,
+        "ces_ipv4_physical_nobypass_active": legacy_no_bypass,
+        "ipv4_claude_isolation_active": claude_guard_active or legacy_active,
+    }
+
+
 def inspect_windows_firewall_guard(
     *,
     ipv6_rule_name: str = "CES-Block-Public-IPv6-Direct",
     status_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Read-only inspection of Windows Fail-Closed Firewall rules & App-Direct daemon status."""
+    """Read-only inspection of Windows Fail-Closed Firewall rules (Admin ActiveStore + non-admin registry fallback)."""
     out: Dict[str, Any] = {"available": False}
     if sys.platform != "win32":
         return out
     if status_file is None:
         prog_data = Path(os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE") or "ProgramData")
         status_file = prog_data / "ClaudeEnvShieldStatus" / "status.json"
-    try:
-        raw = _run_ps(
-            "$v6 = Get-NetFirewallRule -PolicyStore ActiveStore -Name '"
-            + ipv6_rule_name
-            + "' -ErrorAction SilentlyContinue; "
-            "$anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
-            "  Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0; "
-            "$profs = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue); "
-            "$allProfsEnabled = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0); "
-            "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
-            "  Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' -and $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' }); "
-            "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
-            "$legacyDefBlock = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0); "
-            "$legacyNoBypass = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block'); "
-            "$claudeGuardActive = ($allProfsEnabled -and $cgBlocks.Count -gt 0); "
-            "$res = [ordered]@{"
-            "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } else { 'none' });"
-            "  all_profiles_enabled = $allProfsEnabled;"
-            "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
-            "  claude_guard_block_count = $cgBlocks.Count;"
-            "  claude_guard_active = $claudeGuardActive;"
-            "  ipv4_default_outbound_block = $legacyDefBlock;"
-            "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
-            "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
-            "}; $res | ConvertTo-Json -Compress"
-        )
-        if raw:
-            out.update(json.loads(raw))
-            out["available"] = True
-    except Exception as exc:
-        out["error_type"] = type(exc).__name__
+
+    if not _is_windows_admin():
+        out.update(_inspect_windows_firewall_registry_non_admin(ipv6_rule_name=ipv6_rule_name))
+    else:
+        try:
+            raw = _run_ps(
+                "$v6 = Get-NetFirewallRule -PolicyStore ActiveStore -Name '"
+                + ipv6_rule_name
+                + "' -ErrorAction SilentlyContinue; "
+                "$anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+                "  Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0; "
+                "$profs = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue); "
+                "$allProfsEnabled = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0); "
+                "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+                "  Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' -and $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' }); "
+                "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
+                "$legacyDefBlock = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0); "
+                "$legacyNoBypass = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block'); "
+                "$claudeGuardActive = ($allProfsEnabled -and $cgBlocks.Count -gt 0); "
+                "$res = [ordered]@{"
+                "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } else { 'none' });"
+                "  all_profiles_enabled = $allProfsEnabled;"
+                "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
+                "  claude_guard_block_count = $cgBlocks.Count;"
+                "  claude_guard_active = $claudeGuardActive;"
+                "  ipv4_default_outbound_block = $legacyDefBlock;"
+                "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
+                "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
+                "}; $res | ConvertTo-Json -Compress"
+            )
+            if raw:
+                out.update(json.loads(raw))
+                out["available"] = True
+                out["requires_admin"] = False
+                out["kernel_verified"] = True
+                out["detected_via"] = "active_store_admin"
+        except Exception as exc:
+            out["error_type"] = type(exc).__name__
 
     if status_file.is_file():
         try:
@@ -778,6 +889,10 @@ def run_doctor(
                     "Windows Firewall Claude/browser physical-NIC IPv4 block rules (CES-ClaudeGuard-Block-*) are not active.",
                     "Run `scripts/windows/replicate-protection.ps1` in Administrator PowerShell to protect Claude, browsers, Node/Bun, and IDEs without blocking domestic apps.",
                 )
+            elif fw_guard.get("detected_via") == "persistent_registry_non_admin":
+                extra_notes.append(
+                    "Windows Firewall rules verified via non-admin PersistentStore registry; run in Administrator PowerShell for live ActiveStore kernel verification."
+                )
         elif plat == "darwin":
             if not (fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active")):
                 penalize(
@@ -794,6 +909,13 @@ def run_doctor(
                     "Linux nftables table `inet ces_guard` is not active.",
                     "Run `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>`.",
                 )
+    elif not skip_firewall and isinstance(fw_guard, dict) and fw_guard.get("requires_admin") and not fw_guard.get("available"):
+        penalize(
+            "firewall_windows_unverified_requires_admin",
+            15,
+            "Could not verify Windows Firewall ActiveStore or registry rules without Administrator privileges.",
+            "Re-run `ces doctor` from Administrator PowerShell (or pass --skip-firewall for non-admin hygiene checks).",
+        )
     elif not skip_firewall and isinstance(fw_guard, dict) and fw_guard.get("requires_root") and not fw_guard.get("available"):
         penalize(
             "firewall_unix_unverified_or_not_installed",

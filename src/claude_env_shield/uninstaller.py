@@ -1072,8 +1072,18 @@ def _decode_wsl_list_output(raw_bytes: bytes) -> List[str]:
     distros: List[str] = []
     for line in text.splitlines():
         clean = line.lstrip("\ufeff").strip()
-        if clean:
-            distros.append(clean)
+        if not clean:
+            continue
+        low = clean.lower()
+        # Reject localized Windows WSL stub help/copyright lines (e.g. when no WSL distro is installed)
+        if any(
+            bad in low
+            for bad in ("microsoft corporation", "(c)", "http://", "https://", "wsl.exe", "--install", "--help")
+        ):
+            continue
+        if len(clean) > 64 or any(ch in clean for ch in ("(", ")", ":", "/", "\\")):
+            continue
+        distros.append(clean)
     return distros
 
 
@@ -1095,6 +1105,8 @@ def audit_wsl_claude_residues(*, platform_name: Optional[str] = None) -> List[Di
         env = dict(os.environ)
         env["WSL_UTF8"] = "1"
         proc = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, env=env, timeout=8)
+        if proc.returncode != 0:
+            return []
         distros = _decode_wsl_list_output(proc.stdout)
         wsl_targets = (
             ".claude",

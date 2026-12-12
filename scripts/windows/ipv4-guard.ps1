@@ -425,7 +425,10 @@ if ($Mode -eq 'inventory') {
     }
 
     @(Get-NetFirewallProfile -PolicyStore PersistentStore) | Export-Clixml (Join-Path $run 'profiles.clixml')
-    $hvSettings = @(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -ErrorAction SilentlyContinue)
+    $hvSettings = @()
+    if (Get-Command Get-NetFirewallHyperVVMSetting -ErrorAction SilentlyContinue) {
+        $hvSettings = @(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -ErrorAction SilentlyContinue)
+    }
     $hvSettings | Export-Clixml (Join-Path $run 'hyperv.clixml')
 
     $processes = @(Get-CimInstance Win32_Process)
@@ -560,14 +563,18 @@ if ($Mode -eq 'apply') {
         }
 
         if ($LockdownHyperV) {
-            $hvList = @(Import-Clixml (Join-Path $run 'hyperv.clixml') -ErrorAction SilentlyContinue)
-            if (-not $hvList.Count) {
-                Write-Warning 'Hyper-V / WSL2 firewall cmdlets returned no VM settings on this Windows build; skipping WSL2 host firewall lockdown.'
+            if (-not (Get-Command Set-NetFirewallHyperVVMSetting -ErrorAction SilentlyContinue)) {
+                Write-Warning 'Hyper-V / WSL2 firewall cmdlets are not available on this Windows version (requires Windows 11 22H2+); skipping WSL2 host firewall lockdown.'
             } else {
-                Set-Content -LiteralPath (Join-Path $run 'hyperv-modified.flag') -Value 'modified' -Encoding ASCII
-                foreach ($v in $hvList) {
-                    Set-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name $v.Name `
-                        -Enabled True -DefaultOutboundAction Block -AllowHostPolicyMerge False -LoopbackEnabled True | Out-Null
+                $hvList = @(Import-Clixml (Join-Path $run 'hyperv.clixml') -ErrorAction SilentlyContinue)
+                if (-not $hvList.Count) {
+                    Write-Warning 'Hyper-V / WSL2 firewall cmdlets returned no VM settings on this Windows build; skipping WSL2 host firewall lockdown.'
+                } else {
+                    Set-Content -LiteralPath (Join-Path $run 'hyperv-modified.flag') -Value 'modified' -Encoding ASCII
+                    foreach ($v in $hvList) {
+                        Set-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name $v.Name `
+                            -Enabled True -DefaultOutboundAction Block -AllowHostPolicyMerge False -LoopbackEnabled True | Out-Null
+                    }
                 }
             }
         }
@@ -667,7 +674,7 @@ if ($Mode -eq 'rollback') {
 
     if (Test-Path -LiteralPath (Join-Path $run 'hyperv-modified.flag')) {
         $hvXml = Join-Path $run 'hyperv.clixml'
-        if (Test-Path -LiteralPath $hvXml) {
+        if ((Test-Path -LiteralPath $hvXml) -and (Get-Command Set-NetFirewallHyperVVMSetting -ErrorAction SilentlyContinue)) {
             foreach ($v in @(Import-Clixml $hvXml)) {
                 Set-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -Name $v.Name `
                     -Enabled $v.Enabled -DefaultOutboundAction $v.DefaultOutboundAction `

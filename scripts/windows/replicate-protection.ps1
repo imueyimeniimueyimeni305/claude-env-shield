@@ -207,7 +207,11 @@ if ($AlignLocaleEnUs) {
     if ($TargetGeoId -le 0) { $TargetGeoId = 244 }
 }
 
-# Preflight: resolve PythonExe to an absolute path & verify package
+# Preflight: add repo src/ to PYTHONPATH for zero-install ZIP runs, resolve PythonExe & verify package
+$repoSrcDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'src'
+if (Test-Path -LiteralPath $repoSrcDir -PathType Container) {
+    $env:PYTHONPATH = if ($env:PYTHONPATH) { $repoSrcDir + ';' + $env:PYTHONPATH } else { $repoSrcDir }
+}
 $resolvedPython = (Get-Command $PythonExe -ErrorAction Stop).Source
 $PythonExe = $resolvedPython
 $verOut = & $PythonExe -m claude_env_shield --version 2>&1

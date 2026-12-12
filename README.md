@@ -17,9 +17,9 @@
 
 ---
 
-## Capability Matrix (`v1.3.1`)
+## Capability Matrix (`v1.3.2`)
 
-| Pillar | Capabilities Included in `v1.3.1` | Commands / Scripts |
+| Pillar | Capabilities Included in `v1.3.2` | Commands / Scripts |
 |---|---|---|
 | **1. Auto-Discovery & Global Config** | Automatically detects installed Clash/Mihomo clients (Clash Verge Rev, Mihomo Party `work/config.yaml` without touching GUI `config.yaml`, FlClash `com.follow\clash`, Nyanpasu, standalone Mihomo; HTTP, Windows Named Pipe, Unix Domain Socket with chunked transfer support, `0.0.0.0` loopback), infers custom residential & upstream groups (**single-hop** or **chained**) without listener hijacking, preserves user `hosts:` and supports `--hosts-from-plan` to eliminate split-DNS drift, auto-bumps colliding listener ports, routes CN rules safely after stripping `DIRECT`, supports `external-proxy` / `vpn` / `none` modes without `preflight` deadlocks, and aligns timezones across 80+ global regions | `ces init --save`, `ces config show`, `ces align --from-proxy --apply` |
 | **2. Fail-Closed Post-Ban Reset, Ban Ledger & Strict Pre-Flight Gate** | Records SHA-256 digests of banned exit IPs (`/32` + `/24` warning), browser/identity slots, and banned email hashes (for global + local `git config user.email` collision detection) in `~/.ces-state/ban-ledger.json` (`0600`); **`ces reset-wizard --apply`** fails closed if banned IP cannot be probed, isolates per-DB SQLite errors, handles live Clash log locks, cleans macOS Safari `Cookies.binarycookies` + `History.db` + sandbox storage, Firefox `places.sqlite` Gecko triggers + `logins.json`, Chromium `History`/`downloads`/`Login Data`/`Preferences`/`WebStorage` buckets, Windows WSL (preserving protected `skills/`/`hooks/`), `HKCU\Environment` `CLAUDE_CONFIG_DIR`, `.mcp.json` nested tokens & `~/.mcp-auth`; **`ces preflight`** strictly blocks stopped/unverified WSL2, polluted `ces-slot:*` profiles, unpurged `~/.ces-backups`, true OS-vs-exit TZ drift (ignoring `TZ` env), and any unreachable/403/451 Anthropic endpoint; **`ces backups purge --apply --shred`** zero-overwrites & deletes read-only backups safely | `ces reset-wizard --banned-slot <old> --purge-all-claude-dir --apply`, `ces backups purge --apply --shred`, `ces preflight --target-slot <new> --bind-slot` |

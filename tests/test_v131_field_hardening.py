@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v131_version_phantom_nic_filter_and_admin_cmd_launcher() -> None:
-    assert __version__ == "1.3.1"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 3, 1)
 
     v4_ps = (REPO_ROOT / "scripts" / "windows" / "ipv4-guard.ps1").read_text(encoding="utf-8")
     assert "$_.Status -ne 'Not Present'" in v4_ps
