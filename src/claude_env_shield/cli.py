@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.3.0."""
+"""Command-line interface for claude-env-shield v1.3.1."""
 
 from __future__ import annotations
 
@@ -226,7 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_br_launch.add_argument(
         "--force-webrtc-proxy-policy",
         action="store_true",
-        help="Add --force-webrtc-ip-handling-policy=disable_non_proxied_udp (recommended when NOT using TUN).",
+        help="Add --force-webrtc-ip-handling-policy=disable_non_proxied_udp (now enabled by default whenever a proxy is active).",
+    )
+    p_br_launch.add_argument(
+        "--allow-non-proxied-webrtc-udp",
+        action="store_true",
+        help="Opt out of default --force-webrtc-ip-handling-policy=disable_non_proxied_udp when using a proxy.",
     )
     p_br_launch.add_argument("--allow-banned-slot", action="store_true", help="Override ban-ledger check (NOT recommended).")
     p_br_launch.add_argument("--allow-tz-mismatch", action="store_true", help="Allow launch on Windows/macOS even when OS timezone differs from target TZ.")
@@ -707,19 +712,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 eff_proxy = None if resolved_p.lower() in ("", "direct") else resolved_p
             eff_lang = args.lang or ctx["expected_lang"] or None
             eff_tz = args.tz or ctx["expected_tz"] or None
-            # Verify live TUN core state before trusting static YAML tun_enable/auto_route
-            tun_verified = False
-            if ctx.get("tun_enable") and ctx.get("tun_auto_route") and ctx.get("runtime_yaml"):
-                try:
-                    from .clash_client import ClashClient
-
-                    live_cfg = ClashClient.from_runtime_yaml(Path(ctx["runtime_yaml"])).get_configs()
-                    live_tun = live_cfg.get("tun") or {}
-                    tun_verified = bool(live_tun.get("enable") and live_tun.get("auto-route"))
-                except Exception:
-                    tun_verified = False
-            auto_webrtc_block = args.force_webrtc_proxy_policy or (
-                bool(eff_proxy) and not tun_verified
+            # Enforce --force-webrtc-ip-handling-policy=disable_non_proxied_udp by default whenever
+            # a proxy URL is active (protects TCP-only nodes & non-TUN sessions with zero downside)
+            auto_webrtc_block = (not args.allow_non_proxied_webrtc_udp) and (
+                args.force_webrtc_proxy_policy or bool(eff_proxy)
             )
             _print_json(
                 launch_isolated_browser(

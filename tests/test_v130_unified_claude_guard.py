@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v130_unified_clash_mixed_stack_and_cn_direct_in_python_and_js() -> None:
-    assert __version__ == "1.3.0"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 3, 0)
 
     cfg = {
         "proxies": [{"name": "Up1", "type": "socks5", "server": "203.0.113.10", "port": 1080}],

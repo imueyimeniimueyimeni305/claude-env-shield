@@ -34,8 +34,10 @@ from .guard_config import (
     QUIC_8443_REJECT_RULE,
     QUIC_REJECT_RULE,
     RESIDENTIAL_PINNED_DOMAINS,
+    TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES,
     build_pinned_domain_quic_reject_rules,
     harden_clash_config,
+    harden_clash_dns_config_yaml,
 )
 
 MARKER_BEGIN = "// CES_CLASH_HARDEN_V1_BEGIN"
@@ -50,6 +52,7 @@ def discover_active_clash_verge_files(clash_dir: Optional[Path] = None) -> Dict[
     disc = discover_proxy_installation(clash_dir=cdir)
     profiles_yaml = cdir / "profiles.yaml"
     config_yaml = Path(disc["startup_yaml"]) if disc.get("startup_yaml") else None
+    dns_config_yaml = cdir / "dns_config.yaml"
     runtime_yaml = Path(disc["runtime_yaml"]) if disc.get("runtime_yaml") else (cdir / "clash-verge.yaml")
 
     active_scripts: List[Path] = []
@@ -105,6 +108,7 @@ def discover_active_clash_verge_files(clash_dir: Optional[Path] = None) -> Dict[
         "proxy_client": disc.get("proxy_client"),
         "current_profile_uid": current_uid,
         "config_yaml": str(config_yaml) if config_yaml is not None and config_yaml.is_file() and config_yaml != runtime_yaml else None,
+        "dns_config_yaml": str(dns_config_yaml) if dns_config_yaml.is_file() else None,
         "runtime_yaml": str(runtime_yaml) if runtime_yaml.is_file() else None,
         "has_profiles_yaml": profiles_yaml.is_file(),
         "active_js_scripts": [str(p) for p in active_scripts],
@@ -130,6 +134,7 @@ def build_hardening_js_block(
         for p in app_direct_paths
         if str(p).strip() and not is_forbidden_app_direct_binary(str(p).strip())
     ]
+    trusted_proc_names = sorted(TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES)
     pinned_quic_rules = build_pinned_domain_quic_reject_rules()
     pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
     global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
@@ -179,6 +184,7 @@ def build_hardening_js_block(
         f"    const PINNED_DOMAINS = {json.dumps(pinned_domain_rules, ensure_ascii=False)};\n"
         f"    const GLOBAL_QUIC_REJECT = {json.dumps(global_quic_rules, ensure_ascii=False)};\n"
         f"    const APP_DIRECT_RULES = {json.dumps(app_rules, ensure_ascii=False)};\n"
+        f"    const TRUSTED_PROC_NAMES = new Set({json.dumps(trusted_proc_names, ensure_ascii=False)});\n"
         f"    const LISTENER_PORT = {lport_js};\n"
         f"    const FIRST_HOP_HOSTS = {json.dumps(hosts_map, ensure_ascii=False)};\n"
         "    let hasResGroup = false;\n"
@@ -239,13 +245,14 @@ def build_hardening_js_block(
         "        const isLan = (up[0] === 'GEOIP' && up[1] === 'LAN') ||\n"
         "          (up[0] === 'GEOSITE' && up[1] === 'PRIVATE') ||\n"
         "          (up[0] === 'IP-CIDR' && __cesIsStrictLanCidr(parts[1]));\n"
-        "        const isApprovedAppPath = up[0] === 'PROCESS-PATH' && appDirectSet.has(parts.join(',').toLowerCase());\n"
         "        const low1 = String(parts[1] || '').toLowerCase();\n"
+        "        const isApprovedAppPath = up[0] === 'PROCESS-PATH' && appDirectSet.has(parts.join(',').toLowerCase());\n"
+        "        const isTrustedProcName = up[0] === 'PROCESS-NAME' && TRUSTED_PROC_NAMES.has(low1);\n"
         "        const isCn = (up[0] === 'GEOIP' && low1 === 'cn') ||\n"
         "          (up[0] === 'GEOSITE' && (low1 === 'cn' || low1 === 'geolocation-cn')) ||\n"
         "          (up[0] === 'DOMAIN-SUFFIX' && low1 === 'cn') ||\n"
         "          (up[0] === 'RULE-SET' && (cnRuleSets.has(low1) || low1.endsWith('-cn') || low1.startsWith('cn-')));\n"
-        "        if (!isLan && !isCn && !isApprovedAppPath) {\n"
+        "        if (!isLan && !isCn && !isApprovedAppPath && !isTrustedProcName) {\n"
         "          parts[tIdx] = RES_GROUP;\n"
         "        }\n"
         "        return parts.join(',');\n"
@@ -255,9 +262,20 @@ def build_hardening_js_block(
         "    const managedSet = new Set([...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...GLOBAL_QUIC_REJECT, ...APP_DIRECT_RULES]);\n"
         "    const filteredExisting = existingRules.filter((r) => !managedSet.has(String(r).trim()));\n"
         "    const rewritten = __cesRewriteRules(filteredExisting);\n"
-        "    out.rules = APP_DIRECT_RULES.length > 0\n"
-        "      ? [...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...APP_DIRECT_RULES, ...GLOBAL_QUIC_REJECT, ...rewritten]\n"
-        "      : [...GLOBAL_QUIC_REJECT, ...PINNED_DOMAINS, ...rewritten];\n"
+        "    const promotedProcRules = [];\n"
+        "    const remainingRules = [];\n"
+        "    for (const r of rewritten) {\n"
+        "      const ps = String(r).split(',').map((s) => s.trim());\n"
+        "      if (ps.length >= 3 && ps[0].toUpperCase() === 'PROCESS-NAME' && ps[ps.length - 1].toUpperCase() === 'DIRECT' && TRUSTED_PROC_NAMES.has(ps[1].toLowerCase())) {\n"
+        "        promotedProcRules.push(r);\n"
+        "      } else {\n"
+        "        remainingRules.push(r);\n"
+        "      }\n"
+        "    }\n"
+        "    const allDirectProcRules = [...APP_DIRECT_RULES, ...promotedProcRules];\n"
+        "    out.rules = allDirectProcRules.length > 0\n"
+        "      ? [...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...allDirectProcRules, ...GLOBAL_QUIC_REJECT, ...remainingRules]\n"
+        "      : [...GLOBAL_QUIC_REJECT, ...PINNED_DOMAINS, ...remainingRules];\n"
         "    if (out['sub-rules'] && typeof out['sub-rules'] === 'object') {\n"
         "      for (const k of Object.keys(out['sub-rules'])) {\n"
         "        if (Array.isArray(out['sub-rules'][k])) out['sub-rules'][k] = __cesRewriteRules(out['sub-rules'][k]);\n"
@@ -276,8 +294,10 @@ def build_hardening_js_block(
         "      : undefined;\n"
         "    out.ipv6 = false;\n"
         "    if (hasPinnedHosts) { out.hosts = mergedHosts; }\n"
+        "    const cleanDns = { ...(out.dns || {}) };\n"
+        "    delete cleanDns['fake-ip-range6'];\n"
         "    out.dns = {\n"
-        "      ...(out.dns || {}),\n"
+        "      ...cleanDns,\n"
         "      enable: true,\n"
         "      listen: ((out.dns || {}).listen) || '0.0.0.0:1053',\n"
         "      'enhanced-mode': 'fake-ip',\n"
@@ -562,6 +582,15 @@ def hot_harden_clash_verge(
             tx.snapshot_copy(yp, scope="clash-harden", note=f"Pre-harden {yp.name}")
             atomic_write_text(yp, yaml.safe_dump(hardened, allow_unicode=True, sort_keys=False))
             modified.append(str(yp))
+
+        # 2b. Also harden Clash Verge Rev's standalone dns_config.yaml (if present) so ipv6: true / fake-ip-range6 never override runtime YAML
+        if discovered.get("dns_config_yaml"):
+            dp = Path(discovered["dns_config_yaml"])
+            dcfg = load_yaml_file(dp, allow_empty=True)
+            hardened_dns = harden_clash_dns_config_yaml(dcfg)
+            tx.snapshot_copy(dp, scope="clash-harden", note="Pre-harden dns_config.yaml")
+            atomic_write_text(dp, yaml.safe_dump(hardened_dns, allow_unicode=True, sort_keys=False))
+            modified.append(str(dp))
 
         # 3. Hot-reload Mihomo without restarting core (when a controller transport is configured & reachable)
         reloaded = False

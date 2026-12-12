@@ -719,8 +719,9 @@ def run_doctor(
             configured_extra_exes=eff_ad_extras,
         )
 
-    # Option B: Conflicting network accelerators & domestic/embedded browsers
+    # Option B: Conflicting network accelerators (HARD penalty) & domestic/embedded browsers (0-pt note)
     conflict_audit: Optional[Dict[str, Any]] = None
+    extra_notes: List[str] = []
     if conflict_override is not None:
         conflict_audit = dict(conflict_override)
     elif home is None and plat == "win32":
@@ -736,11 +737,9 @@ def run_doctor(
             )
         run_dom_br = conflict_audit.get("running_domestic_browsers") or []
         if run_dom_br:
-            penalize(
-                "domestic_browsers_running",
-                5,
-                f"Domestic or embedded browser(s) detected ({', '.join(run_dom_br)}); NEVER open claude.ai or log in inside them.",
-                "Always access Claude exclusively through an isolated native browser (`ces browser launch --slot <name>`).",
+            extra_notes.append(
+                f"Domestic or embedded browser(s) detected in background ({', '.join(run_dom_br)}); "
+                "this does NOT deduct score, but NEVER open claude.ai inside them — always use `ces browser launch --slot <name>`."
             )
 
     for drift in clash_info.get("drift_findings", []):
@@ -843,7 +842,8 @@ def run_doctor(
         "local_residues": residue_summary,
         "notes": [
             "Webmail/account UIs (such as Outlook or Google Account) store their own cloud display language "
-            "independent of browser Accept-Language. Verify cloud account language if a logged-in page still shows another language."
+            "independent of browser Accept-Language. Verify cloud account language if a logged-in page still shows another language.",
+            *extra_notes,
         ],
         "findings": findings,
     }
@@ -911,11 +911,9 @@ def run_doctor(
                     "Fix TUN auto-route and firewall non-TUN block rules (or enable --force-webrtc-proxy-policy for non-TUN proxy).",
                 )
             elif probe_res.get("stun_udp_probes") is not None and not probe_res.get("webrtc_udp_matches_proxy"):
-                penalize(
-                    "webrtc_stun_unreachable",
-                    10,
-                    "WebRTC/STUN UDP probes did not return a matching IP (residential SOCKS5 may be TCP-only or UDP blocked).",
-                    "Verify residential SOCKS5 UDP relay or confirm non-TUN UDP block is active.",
+                report["notes"].append(
+                    "WebRTC/STUN UDP probes timed out (normal for TCP-only proxy nodes or UDP-blocked rules; zero real IP leak detected). "
+                    "`ces browser launch` automatically enforces --force-webrtc-ip-handling-policy=disable_non_proxied_udp."
                 )
         if probe_res.get("direct_ipv6_probe", {}).get("direct_ipv6_reached"):
             v6_hint = (

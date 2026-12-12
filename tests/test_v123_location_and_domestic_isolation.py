@@ -225,8 +225,9 @@ def test_v123_doctor_and_preflight_enforce_location_and_conflicts_and_advisories
     assert "os_location_services_enabled" in pf_bad["blockers"]
     assert "browser_claude_geolocation_allowed" in pf_bad["blockers"]
     assert "running_network_accelerators_detected" in pf_bad["blockers"]
-    # Domestic browser reminder is an advisory warning (never deadlocks!), while domestic_apps_audit is informational (0 penalty)
-    assert "domestic_browsers_running" in pf_bad["warnings"]
+    # Domestic/embedded browser running in background is a 0-pt informational note (never deducts score or blocks!)
+    assert "domestic_browsers_running" not in pf_bad["blockers"]
+    assert "domestic_browsers_running" not in pf_bad["warnings"]
 
     # 2. Fixing browser geolocation + exiting accelerator + passing allow_location_enabled=True reaches ready=True!
     (chrome_def / "Preferences").write_text(
@@ -263,7 +264,7 @@ def test_v123_doctor_and_preflight_enforce_location_and_conflicts_and_advisories
     )
     assert pf_ok["ready"] is True
     assert "os_location_services_enabled" in pf_ok["warnings"]
-    assert "domestic_browsers_running" in pf_ok["warnings"]
+    assert "domestic_browsers_running" not in pf_ok["blockers"]
 
 
 def test_v123_cli_and_windows_script_invariants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

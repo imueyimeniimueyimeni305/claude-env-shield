@@ -54,6 +54,43 @@ def load_yaml_file(path: Path, *, allow_empty: bool = False) -> Dict[str, Any]:
     return data
 
 
+def discover_live_windows_mihomo_pipes() -> List[str]:
+    """Enumerate active local Windows Named Pipes belonging to Clash Verge / Mihomo controllers.
+
+    Prioritizes Clash Verge Rev Service Mode (`verge-mihomo-production-*`) over stale sidecar
+    pipes so `live_core` inspection and hot-reload succeed even when `clash-verge.yaml` retains
+    an older `sidecar-release-*` pipe path.
+    """
+    if sys.platform != "win32":
+        return []
+    try:
+        names = os.listdir(r"\\.\pipe")
+    except OSError:
+        return []
+    matches: List[str] = []
+    for name in names:
+        low = name.lower()
+        if not any(tok in low for tok in ("verge-mihomo", "mihomo", "clash-verge", "clash_verge")):
+            continue
+        if any(skip in low for skip in ("log", "ipc", "event", "mutex")):
+            continue
+        matches.append(r"\\.\pipe\\" + name)
+
+    def _priority(pipe_str: str) -> tuple[int, str]:
+        low = pipe_str.lower()
+        if "verge-mihomo-production" in low:
+            return (0, low)
+        if "verge-mihomo" in low and "sidecar" not in low:
+            return (1, low)
+        if "verge-mihomo" in low:
+            return (2, low)
+        if "mihomo" in low:
+            return (3, low)
+        return (4, low)
+
+    return sorted(set(matches), key=_priority)
+
+
 class ClashClient:
     """Minimal Mihomo / Clash controller client supporting Windows Named Pipe, Unix Domain Socket, and localhost HTTP."""
 
@@ -95,6 +132,17 @@ class ClashClient:
             try:
                 return self._request_pipe(method, path, payload)
             except OSError:
+                # Fallback-discover live Clash Verge Rev Service Mode pipe when YAML retains stale sidecar pipe
+                orig_pipe = self.pipe_path
+                for cand_pipe in discover_live_windows_mihomo_pipes():
+                    if cand_pipe.lower() == orig_pipe.lower():
+                        continue
+                    try:
+                        self.pipe_path = cand_pipe
+                        return self._request_pipe(method, path, payload)
+                    except Exception:
+                        continue
+                self.pipe_path = orig_pipe
                 if not self.http_controller:
                     raise
         if self.unix_socket and sys.platform != "win32" and hasattr(socket, "AF_UNIX"):

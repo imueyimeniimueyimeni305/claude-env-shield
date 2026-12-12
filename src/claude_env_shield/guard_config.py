@@ -77,6 +77,64 @@ RESIDENTIAL_PINNED_DOMAINS: Sequence[str] = (
 QUIC_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
 QUIC_8443_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT"
 
+# Known trusted domestic & remote-control process basenames whose existing `PROCESS-NAME,...,DIRECT`
+# rules in user Clash subscriptions are preserved strictly BELOW RESIDENTIAL_PINNED_DOMAINS
+# (browsers, Claude, shells, and unknown process names are NEVER preserved here).
+TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES = frozenset(
+    {
+        "gameviewer.exe",
+        "gameviewerserver.exe",
+        "gameviewerservice.exe",
+        "gameviewerhealth.exe",
+        "uuremote.exe",
+        "uuremoteservice.exe",
+        "todesk.exe",
+        "todesk_service.exe",
+        "awesun.exe",
+        "awesun_guard.exe",
+        "sunloginclient.exe",
+        "rustdesk.exe",
+        "anydesk.exe",
+        "teamviewer.exe",
+        "teamviewer_service.exe",
+        "parsecd.exe",
+        "pservice.exe",
+        "sunshine.exe",
+        "weixin.exe",
+        "wechat.exe",
+        "wxwork.exe",
+        "qq.exe",
+        "tim.exe",
+        "dingtalk.exe",
+        "feishu.exe",
+        "lark.exe",
+        "wemeetapp.exe",
+        "tencentmeeting.exe",
+        "wps.exe",
+        "wpsoffice.exe",
+        "baidunetdisk.exe",
+        "baidunetdiskhost.exe",
+        "baidunetdiskrender.exe",
+        "yundetectservice.exe",
+        "adrive.exe",
+        "cloudmusic.exe",
+        "slack.exe",
+        "discord.exe",
+        "zoom.exe",
+        "ms-teams.exe",
+        "teams.exe",
+        "telegram.exe",
+    }
+)
+
+
+def is_trusted_domestic_remote_process_name(name: str) -> bool:
+    """Return True only for known non-browser domestic/remote-control desktop process names."""
+    clean = str(name or "").strip().lower()
+    if not clean or is_forbidden_app_direct_binary(clean):
+        return False
+    return clean in TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES
+
 
 def build_pinned_domain_quic_reject_rules() -> List[str]:
     """Return UDP/443 QUIC reject rules scoped to non-STUN residential-pinned domains.
@@ -285,12 +343,15 @@ def harden_clash_config(
             if target_idx is not None and upper_parts[target_idx] in ("DIRECT", "COMPATIBLE"):
                 is_local = _is_lan_rule(parts)
                 is_cn_domestic = _is_cn_domestic_rule(parts)
-                # Only preserve pinned non-forbidden PROCESS-PATH (NEVER browsers, Claude, shells, or PROCESS-NAME!)
+                # Preserve pinned non-forbidden PROCESS-PATH AND known domestic/remote PROCESS-NAME
+                # (NEVER browsers, Claude, shells, or arbitrary unknown process names!)
                 is_scoped_proc = (
                     preserve_process_direct_rules
-                    and upper_parts[0] == "PROCESS-PATH"
                     and len(parts) >= 3
-                    and not is_forbidden_app_direct_binary(parts[1])
+                    and (
+                        (upper_parts[0] == "PROCESS-PATH" and not is_forbidden_app_direct_binary(parts[1]))
+                        or (upper_parts[0] == "PROCESS-NAME" and is_trusted_domestic_remote_process_name(parts[1]))
+                    )
                 )
                 if not is_local and not is_cn_domestic and not is_scoped_proc:
                     parts[target_idx] = residential_group
@@ -335,9 +396,11 @@ def harden_clash_config(
             if (
                 preserve_process_direct_rules
                 and len(parts) >= 3
-                and parts[0].upper() == "PROCESS-PATH"
                 and parts[-1].upper() == "DIRECT"
-                and not is_forbidden_app_direct_binary(parts[1])
+                and (
+                    (parts[0].upper() == "PROCESS-PATH" and not is_forbidden_app_direct_binary(parts[1]))
+                    or (parts[0].upper() == "PROCESS-NAME" and is_trusted_domestic_remote_process_name(parts[1]))
+                )
             ):
                 if r_clean.lower() not in seen_app_low:
                     seen_app_low.add(r_clean.lower())
@@ -404,6 +467,7 @@ def harden_clash_config(
         dns["fallback"] = []
         dns["default-nameserver"] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
         dns["ipv6"] = False
+        dns.pop("fake-ip-range6", None)
     out["ipv6"] = False
     if pinned_hosts:
         out["hosts"] = pinned_hosts
@@ -436,6 +500,38 @@ def harden_clash_config(
         },
     }
 
+    return out
+
+
+def harden_clash_dns_config_yaml(
+    cfg: Dict[str, Any],
+    *,
+    doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
+) -> Dict[str, Any]:
+    """Harden Clash Verge Rev's standalone `dns_config.yaml` (eliminates ipv6: true & fake-ip-range6 override drift)."""
+    out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    out["enable"] = True
+    out["listen"] = out.get("listen") or "0.0.0.0:1053"
+    out["enhanced-mode"] = "fake-ip"
+    out["fake-ip-range"] = out.get("fake-ip-range") or "198.18.0.1/16"
+    out["fake-ip-filter-mode"] = "blacklist"
+    if isinstance(out.get("fake-ip-filter"), list):
+        out["fake-ip-filter"] = [
+            f
+            for f in out["fake-ip-filter"]
+            if str(f).strip().lower() not in ("*", "+", "+.*", "+.*.*", "**", "geosite:cn", "stun.*")
+        ]
+    out["nameserver"] = list(doh_servers)
+    out["proxy-server-nameserver"] = list(doh_servers)
+    out["proxy-server-nameserver-policy"] = {}
+    out["direct-nameserver"] = []
+    out["direct-nameserver-follow-policy"] = False
+    out["respect-rules"] = False
+    out["nameserver-policy"] = {}
+    out["fallback"] = []
+    out["default-nameserver"] = list(doh_servers)
+    out["ipv6"] = False
+    out.pop("fake-ip-range6", None)
     return out
 
 

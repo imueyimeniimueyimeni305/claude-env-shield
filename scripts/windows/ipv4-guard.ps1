@@ -139,7 +139,7 @@ function Get-LiveTunAndPhysicalAdapters([string]$PreferredTun) {
     }
     $tunName = if ($tunAdapter) { [string]$tunAdapter.Name } else { $PreferredTun }
     $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-        $_.InterfaceAlias -ne $tunName -and $_.InterfaceType -ne 24
+        $_.InterfaceAlias -ne $tunName -and $_.InterfaceType -ne 24 -and $_.Status -ne 'Not Present'
     } | Select-Object -ExpandProperty Name)
     return @{
         tun_adapter = $tunAdapter

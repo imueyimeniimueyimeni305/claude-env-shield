@@ -80,7 +80,7 @@ APP_DIRECT_PRESETS: Dict[str, Tuple[str, ...]] = {
     "feishu": ("Feishu.exe", "Lark.exe"),
     "wemeet": ("wemeetapp.exe", "TencentMeeting.exe"),
     "wps": ("wps.exe", "wpsoffice.exe"),
-    "baidunetdisk": ("BaiduNetdisk.exe",),
+    "baidunetdisk": ("BaiduNetdisk.exe", "BaiduNetdiskHost.exe", "BaiduNetdiskRender.exe", "yundetectservice.exe"),
     "aliyundrive": ("aDrive.exe",),
     "cloudmusic": ("cloudmusic.exe",),
 }

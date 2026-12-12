@@ -368,7 +368,7 @@ def test_clash_full_group_compatible_subrules_and_app_direct_chunking_httpdns(tm
             "fake-ip-filter": ["*", "localhost"],
         },
         "rules": [
-            "PROCESS-NAME,Weixin.exe,DIRECT",
+            "PROCESS-NAME,UnknownSpoof.exe,DIRECT",
             "DOMAIN-SUFFIX,example.org,COMPATIBLE",
             "MATCH,DIRECT",
         ],
@@ -390,7 +390,7 @@ def test_clash_full_group_compatible_subrules_and_app_direct_chunking_httpdns(tm
     # Rules: QUIC 443 + 8443 top, PROCESS-NAME rewritten, COMPATIBLE rewritten, sub-rules rewritten
     assert hard["rules"][0] == QUIC_REJECT_RULE
     assert hard["rules"][1] == QUIC_8443_REJECT_RULE
-    assert "PROCESS-NAME,Weixin.exe,Residential-Exit" in hard["rules"]
+    assert "PROCESS-NAME,UnknownSpoof.exe,Residential-Exit" in hard["rules"]
     assert "DOMAIN-SUFFIX,example.org,Residential-Exit" in hard["rules"]
     assert hard["sub-rules"]["sub1"] == [
         "DOMAIN-SUFFIX,leak.example,Residential-Exit",

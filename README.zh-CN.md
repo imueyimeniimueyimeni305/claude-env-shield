@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.3.0）
+# claude-env-shield（中文说明 · v1.3.1）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@
 
 ---
 
-## `v1.3.0` 全景能力矩阵
+## `v1.3.1` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -132,6 +132,7 @@ ces triage --code 403 --run-probes
   ```powershell
   # 唯一统一命令，零额外参数，开箱即用：
   .\scripts\windows\replicate-protection.ps1
+  # 也可直接右键 scripts\windows\run-admin-protection.cmd -> "以管理员身份运行"！
   ```
 - **Windows 分步运维与压测手册（看门狗 + WFP 5157 压测）**：详见 [docs/WINDOWS_FAIL_CLOSED_GUIDE.md](docs/WINDOWS_FAIL_CLOSED_GUIDE.md)。
   - 故障压测示例（管理员 PowerShell）：`.\scripts\windows\fault-acceptance.ps1 -Scenario core-stop -RunDir .\runs\guard-01 -DurationSeconds 60 -AllowDisruption`
