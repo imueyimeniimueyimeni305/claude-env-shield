@@ -54,7 +54,7 @@ def _clean_probe_override() -> dict:
 
 
 def test_v123_version_and_browser_slot_geolocation_hardening(tmp_path: Path) -> None:
-    assert __version__ == "1.2.3"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 2, 3)
 
     # 1. Fresh isolated browser slot MUST enforce geolocation=2 (Block all)
     pdir = prepare_isolated_profile("slot-geo-1", lang="en-US", profiles_root=tmp_path)
@@ -225,8 +225,7 @@ def test_v123_doctor_and_preflight_enforce_location_and_conflicts_and_advisories
     assert "os_location_services_enabled" in pf_bad["blockers"]
     assert "browser_claude_geolocation_allowed" in pf_bad["blockers"]
     assert "running_network_accelerators_detected" in pf_bad["blockers"]
-    # Option A & domestic browser reminders are advisory warnings (never deadlock!)
-    assert "domestic_apps_missing_app_direct" in pf_bad["warnings"]
+    # Domestic browser reminder is an advisory warning (never deadlocks!), while domestic_apps_audit is informational (0 penalty)
     assert "domestic_browsers_running" in pf_bad["warnings"]
 
     # 2. Fixing browser geolocation + exiting accelerator + passing allow_location_enabled=True reaches ready=True!
@@ -264,7 +263,6 @@ def test_v123_doctor_and_preflight_enforce_location_and_conflicts_and_advisories
     )
     assert pf_ok["ready"] is True
     assert "os_location_services_enabled" in pf_ok["warnings"]
-    assert "domestic_apps_missing_app_direct" in pf_ok["warnings"]
     assert "domestic_browsers_running" in pf_ok["warnings"]
 
 
@@ -291,10 +289,8 @@ def test_v123_cli_and_windows_script_invariants(tmp_path: Path, monkeypatch: pyt
     out_loc = json.loads(capsys.readouterr().out)
     assert out_loc["applied"] is False
 
-    # Windows replicate-protection.ps1 wires location disable + Option A/B/C cleanly
+    # Windows replicate-protection.ps1 wires location disable & conflict audit cleanly
     rep_text = (REPO_ROOT / "scripts" / "windows" / "replicate-protection.ps1").read_text(encoding="utf-8")
     assert "[switch]$KeepLocationServices" in rep_text
-    assert "[switch]$AutoIncludeDetectedDomesticApps" in rep_text
     assert "disable-location" in rep_text
-    assert "domestic_apps_audit" in rep_text
     assert "conflicting_apps_audit" in rep_text

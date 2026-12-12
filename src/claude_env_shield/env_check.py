@@ -227,11 +227,22 @@ def inspect_windows_firewall_guard(
             "$anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
             "  Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0; "
             "$profs = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue); "
+            "$allProfsEnabled = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0); "
+            "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+            "  Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' -and $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' }); "
             "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
+            "$legacyDefBlock = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0); "
+            "$legacyNoBypass = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block'); "
+            "$claudeGuardActive = ($allProfsEnabled -and $cgBlocks.Count -gt 0); "
             "$res = [ordered]@{"
+            "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } else { 'none' });"
+            "  all_profiles_enabled = $allProfsEnabled;"
             "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
-            "  ipv4_default_outbound_block = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0);"
-            "  ces_ipv4_physical_nobypass_active = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block');"
+            "  claude_guard_block_count = $cgBlocks.Count;"
+            "  claude_guard_active = $claudeGuardActive;"
+            "  ipv4_default_outbound_block = $legacyDefBlock;"
+            "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
+            "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
             "}; $res | ConvertTo-Json -Compress"
         )
         if raw:
@@ -686,7 +697,8 @@ def run_doctor(
             "Run `ces privacy apply` (or `ces privacy isolate-dirs --apply`) to isolate domestic & sensitive directories from Claude Code.",
         )
 
-    # Option A: Installed domestic apps missing from App-Direct (Clash/Mihomo Windows hosts)
+    # Option A: Informational audit of installed domestic apps (under the unified standard,
+    # GEOIP,CN,DIRECT + DefaultOutboundAction=Allow route domestic apps DIRECT automatically with zero penalty!)
     domestic_audit: Optional[Dict[str, Any]] = None
     if domestic_audit_override is not None:
         domestic_audit = dict(domestic_audit_override)
@@ -705,15 +717,6 @@ def run_doctor(
         domestic_audit = audit_installed_domestic_apps(
             configured_presets=eff_ad_presets,
             configured_extra_exes=eff_ad_extras,
-        )
-    if isinstance(domestic_audit, dict) and domestic_audit.get("needs_attention"):
-        uncov = domestic_audit.get("uncovered_presets") or []
-        rec_cmd = str(domestic_audit.get("recommended_command") or "ces config set app_direct_presets cn-common")
-        penalize(
-            "domestic_apps_missing_app_direct",
-            5,
-            f"Installed domestic/remote app(s) ({', '.join(uncov)}) are not configured in app_direct_presets and may detour via overseas proxy or lose connectivity under fail-closed firewall.",
-            f"Run `{rec_cmd}` and re-run `scripts/windows/replicate-protection.ps1`.",
         )
 
     # Option B: Conflicting network accelerators & domestic/embedded browsers
@@ -764,19 +767,17 @@ def run_doctor(
                     "Windows Firewall public IPv6 outbound block rule is inactive.",
                     "Run `scripts/windows/ipv6-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01` (or `replicate-protection.ps1`).",
                 )
-            if not fw_guard.get("ipv4_default_outbound_block"):
+            v4_iso_ok = bool(
+                fw_guard.get("ipv4_claude_isolation_active")
+                or fw_guard.get("claude_guard_active")
+                or (fw_guard.get("ipv4_default_outbound_block") and fw_guard.get("ces_ipv4_physical_nobypass_active"))
+            )
+            if not v4_iso_ok:
                 penalize(
-                    "firewall_ipv4_default_outbound_not_block",
-                    20,
-                    "Windows Firewall DefaultOutboundAction is NOT set to Block across all profiles.",
-                    "Run `scripts/windows/replicate-protection.ps1` in Administrator PowerShell.",
-                )
-            if not fw_guard.get("ces_ipv4_physical_nobypass_active"):
-                penalize(
-                    "firewall_ipv4_physical_nobypass_inactive",
-                    10,
-                    "Explicit CES-IPv4-Physical-NoBypass firewall rule is not active on non-TUN NICs.",
-                    "Run `scripts/windows/ipv4-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01` (or `replicate-protection.ps1`).",
+                    "firewall_claude_ipv4_guard_inactive",
+                    25,
+                    "Windows Firewall Claude/browser physical-NIC IPv4 block rules (CES-ClaudeGuard-Block-*) are not active.",
+                    "Run `scripts/windows/replicate-protection.ps1` in Administrator PowerShell to protect Claude, browsers, Node/Bun, and IDEs without blocking domestic apps.",
                 )
         elif plat == "darwin":
             if not (fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active")):

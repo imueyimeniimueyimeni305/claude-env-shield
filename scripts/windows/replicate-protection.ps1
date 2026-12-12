@@ -1,28 +1,29 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Zero-manual-step Windows replication bootstrapper for claude-env-shield (v1.2.3).
+  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.3.0).
 
 .DESCRIPTION
-  Replicates the full defense-in-depth protection stack onto any Windows PC in
-  a single transactional flow with automatic Clash/Mihomo topology discovery:
-    0) Verifies Admin privileges, checks no active Claude process is running, and
-       auto-discovers your installed Clash/Mihomo client, groups, dedicated port,
-       TUN adapter, and running core executable.
-    1) Auto-discovers optional opt-in App-Direct presets (e.g. slack, discord, zoom,
-       teams, telegram, wechat, todesk, sunlogin) & pins SHA-256 digests.
-    2) Captures initial clean firewall baseline (preserved immutably across re-runs!)
-       and computes exact CIDR-complement physical-NIC block plan (supporting both
-       single-hop residential and chained relay topologies).
-    3) Auto-hardens active Clash/Mihomo JS/YAML (pinning dedicated loopback listener)
-       and hot-reloads Mihomo without restarting the core.
-    4) Aligns OS timezone (explicit -TargetTimezone or auto-detected from exit IP)
-       and writes official Claude Code privacy + dedicated residential proxy settings.
-    5) Applies public IPv6 block + IPv4 default-outbound-block kill-switch with
-       explicit management IP /32 rules & dead-man's-switch watchdogs, verifies
-       ActiveStore + STUN WebRTC alignment, and commits fail-closed mode.
-    6) Installs & starts the SYSTEM App-Direct learner (only if binaries pinned)
-       and runs a final redacted 0-100 `ces doctor --run-probes` report.
+  Deploys ONE unified, zero-friction, fail-closed standard for any Windows PC
+  (local or remote via UU Remote / ToDesk / Sunlogin / RDP):
+    0) Verifies Admin privileges, checks no active Claude process is running,
+       auto-discovers your Clash/Mihomo client, proxy groups, listener port, and
+       TUN adapter, and warns on conflicting game accelerators / domestic browsers.
+    1) Pins PROCESS-PATH DIRECT rules ONLY for running remote-control apps (plus any
+       optional custom presets) so their UDP/443 relays skip Clash global QUIC reject.
+    2) Captures firewall baseline and discovers all Claude, browser, Node/Bun & AI IDE
+       executables to guard on physical NICs.
+    3) Auto-hardens Clash/Mihomo (tun.stack=mixed, pinned residential AI/antifraud/STUN
+       domains at top, dedicated 127.0.0.1:7898 listener, preserving GEOIP,CN,DIRECT
+       so all domestic apps & child processes route DIRECT natively) and hot-reloads.
+    4) Aligns OS timezone, disables Windows physical Location Services (preventing
+       Wi-Fi BSSID coordinate leaks), and applies Claude Code telemetry opt-out +
+       permissions.deny domestic/sensitive directory isolation + dedicated proxy.
+    5) Applies public IPv6 block + unified Claude-scoped IPv4 physical-NIC block
+       (keeping DefaultOutboundAction=Allow so domestic apps & P2P UDP remote control
+       run 100% natively without lockout or a 5-second learning daemon), verifies
+       ActiveStore + live probes, commits, and registers reboot/update auto-sync.
+    6) Runs final redacted 0-100 `ces doctor --run-probes` report.
 #>
 [CmdletBinding()]
 param(
@@ -47,6 +48,8 @@ param(
     [string]$AppDirectPresets = '',
 
     [string[]]$ExtraAppDirectExes = @(),
+
+    [string[]]$ExtraProtectedExes = @(),
 
     [string[]]$ManagementIPs = @(),
 
@@ -207,16 +210,13 @@ if ($AlignLocaleEnUs) {
 # Preflight: resolve PythonExe to an absolute path & verify package
 $resolvedPython = (Get-Command $PythonExe -ErrorAction Stop).Source
 $PythonExe = $resolvedPython
-if ($PythonExe -match '\\WindowsApps\\') {
-    Write-Warning ('PythonExe points to a WindowsApps store alias (' + $PythonExe + '), which NT AUTHORITY\SYSTEM cannot execute. Pass -PythonExe <full_path_to_python.exe> if installing App-Direct daemon.')
-}
 $verOut = & $PythonExe -m claude_env_shield --version 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw ('claude-env-shield is not importable from PythonExe (' + $PythonExe + '). Run `pip install -e .` first or pass -PythonExe <path>.')
 }
 Write-Host ('[CES] Preflight OK: ' + ($verOut | Select-Object -First 1) + ' (' + $PythonExe + ')') -ForegroundColor Green
 
-# Step 0: Auto-discover local Clash/Mihomo topology (preserves saved app_direct_presets & extra_exes!)
+# Step 0: Auto-discover local Clash/Mihomo topology & audit conflicting apps
 $initArgs = @('-m', 'claude_env_shield', 'init', '--save')
 if ($ClashDir) { $initArgs += @('--clash-dir', $ClashDir) }
 if ($ResidentialGroup -and $ResidentialGroup -ne 'auto') { $initArgs += @('--residential-group', $ResidentialGroup) }
@@ -234,24 +234,7 @@ $savedExtras = if ($resolved.app_direct_extra_exes) { @($resolved.app_direct_ext
 $effectivePresets = Merge-UniqueTokens $savedPresets @($AppDirectPresets)
 $effectiveExtraExes = Merge-UniqueTokens $savedExtras $ExtraAppDirectExes
 
-# Option A: Surface installed domestic apps that are not yet pinned in App-Direct
-$domAudit = $initData.domestic_apps_audit
-if ($domAudit -and $domAudit.uncovered_presets) {
-    $effLower = @($effectivePresets | ForEach-Object { $_.ToLowerInvariant() })
-    $stillUncovered = @($domAudit.uncovered_presets | Where-Object { $effLower -notcontains ([string]$_).ToLowerInvariant() })
-    if ($stillUncovered.Count -gt 0 -and ($effLower -notcontains 'china-apps')) {
-        if ($AutoIncludeDetectedDomesticApps) {
-            Write-Host ('[CES] Auto-including detected installed domestic apps into App-Direct: ' + ($stillUncovered -join ', ')) -ForegroundColor Cyan
-            $effectivePresets = Merge-UniqueTokens $effectivePresets $stillUncovered
-        } else {
-            Write-Host ('[CES] REMINDER (Domestic Apps): Detected installed domestic app(s) NOT yet configured for App-Direct: ' + ($stillUncovered -join ', ')) -ForegroundColor Yellow
-            Write-Host ('[CES]   To route them DIRECT (off your residential Claude exit), run: ' + $domAudit.recommended_command) -ForegroundColor Yellow
-            Write-Host '[CES]   Or re-run this script with -AutoIncludeDetectedDomesticApps (or -AppDirectPresets "cn-common" / "china-apps").' -ForegroundColor Yellow
-        }
-    }
-}
-
-# Option B: Warn on active TUN-conflicting game/network accelerators and domestic/embedded browsers
+# Warn on active TUN-conflicting game/network accelerators and domestic/embedded browsers
 $confAudit = $initData.conflicting_apps_audit
 if ($confAudit) {
     $runAccels = if ($confAudit.running_accelerators) { @($confAudit.running_accelerators) } else { @() }
@@ -265,10 +248,8 @@ if ($confAudit) {
 }
 
 $remoteInfo = Find-RunningRemoteControl
-$effectiveIncludeRdp = [bool]$IncludeRdpManagement
 if ($remoteInfo.active -and -not $NoAutoProtectRemoteControl) {
-    Write-Host ('[CES] Active remote-control detected (' + ($remoteInfo.processes -join ', ') + '). Auto-protecting via App-Direct + interactive COMMIT safety gate.') -ForegroundColor Yellow
-    if ($remoteInfo.has_rdp) { $effectiveIncludeRdp = $true }
+    Write-Host ('[CES] Active remote-control detected (' + ($remoteInfo.processes -join ', ') + '). Unified Claude-scoped firewall keeps remote control 100% native & unblocked.') -ForegroundColor Green
 }
 
 if (-not $ClashDir -and $resolved.clash_dir) { $ClashDir = [string]$resolved.clash_dir }
@@ -293,7 +274,6 @@ $effectiveListenerPort = if ($ListenerPort -gt 0) {
     7898
 }
 
-# Avoid split-port/scheme bug: honor listener_scheme (http vs socks5) & pinned listener port consistently!
 if ($ProxyUrl -eq 'auto') {
     $lScheme = if ($resolved.topology -and $resolved.topology.listener_scheme) { [string]$resolved.topology.listener_scheme } else { 'http' }
     $ProxyUrl = $lScheme + '://127.0.0.1:' + $effectiveListenerPort
@@ -326,33 +306,30 @@ if (-not (Test-Path -LiteralPath $ProtectedDataDir)) {
     New-Item -ItemType Directory -Path $ProtectedDataDir -Force | Out-Null
 }
 
-# Step 1: App-Direct discovery, SHA-256 pinning & live endpoint pre-seeding
-# Honors saved ~/.ces-state/config.json presets + CLI overrides + auto-detected running remote-control apps!
+# Step 1: Pin PROCESS-PATH DIRECT rules for active remote-control apps (plus any optional custom presets)
+# so their UDP/443 relays skip Clash's global QUIC UDP/443 REJECT rule; all other domestic traffic
+# automatically routes DIRECT via preserved GEOIP,CN,DIRECT + mixed TUN stack!
 $policyPath = Join-Path $ProtectedDataDir 'app-direct-policy.json'
 $hasPolicy = $false
-$shouldRunAppDirectInit = ($effectivePresets.Count -gt 0) -or ($effectiveExtraExes.Count -gt 0) -or ($remoteInfo.active -and -not $NoAutoProtectRemoteControl)
-if ($shouldRunAppDirectInit) {
-    $initPolicyArgs = @('-m', 'claude_env_shield', 'app-direct', 'init', '--policy', $policyPath, '--seed-from-runtime-yaml', $runtimeYaml)
+$shouldPinProcessDirect = ($effectivePresets.Count -gt 0) -or ($effectiveExtraExes.Count -gt 0) -or ($remoteInfo.active -and -not $NoAutoProtectRemoteControl)
+if ($shouldPinProcessDirect) {
+    $initPolicyArgs = @('-m', 'claude_env_shield', 'app-direct', 'init', '--policy', $policyPath)
     if ($effectivePresets.Count -gt 0) { $initPolicyArgs += @('--presets', ($effectivePresets -join ',')) }
     foreach ($ex in $effectiveExtraExes) { $initPolicyArgs += @('--extra-exe', $ex) }
     if (-not $NoAutoProtectRemoteControl) { $initPolicyArgs += '--auto-detect-remote' }
-    Invoke-Checked $PythonExe $initPolicyArgs 'Discovering, pinning & pre-seeding signed App-Direct binaries'
+    Invoke-Checked $PythonExe $initPolicyArgs 'Pinning remote-control / optional PROCESS-PATH DIRECT rules'
     if (Test-Path -LiteralPath $policyPath) {
         $polObj = Get-Content -LiteralPath $policyPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($polObj.trusted_binaries -and @($polObj.trusted_binaries).Count -gt 0) {
             $hasPolicy = $true
-        } else {
-            Write-Host '[CES] No matching App-Direct binaries found on this machine; skipping App-Direct rules & daemon.' -ForegroundColor Yellow
         }
     }
 }
 
-# Step 2: Snapshot firewall baseline (preserving immutable pre-CES initial baseline across re-runs!)
+# Step 2: Snapshot firewall baseline & discover protected Claude/browser/Node/IDE binaries
 $v6Script = Join-Path $PSScriptRoot 'ipv6-guard.ps1'
 $v4Script = Join-Path $PSScriptRoot 'ipv4-guard.ps1'
 $allManagementIPs = @($ManagementIPs | Where-Object { $_ -and $_.Trim() })
-$hasExistingV4 = [bool](Get-NetFirewallRule -PolicyStore PersistentStore -Group 'CES IPv4 Guard' -ErrorAction SilentlyContinue)
-$immutableBaselineDir = Join-Path $ProtectedDataDir 'initial-baseline'
 
 if (-not $SkipFirewall) {
     $invParams = @{
@@ -361,61 +338,24 @@ if (-not $SkipFirewall) {
         CoreProcessName   = $CoreProcessName
         TunInterfaceAlias = $TunInterfaceAlias
     }
-    if ($effectiveIncludeRdp) { $invParams.IncludeRdpManagement = $true }
-    if ($ManagementProcessNames.Count -gt 0) { $invParams.ManagementProcessNames = $ManagementProcessNames }
+    if ($ExtraProtectedExes.Count -gt 0) { $invParams.ExtraProtectedExes = $ExtraProtectedExes }
     & $v4Script @invParams
     if ($LASTEXITCODE -ne 0) { throw 'IPv4 guard inventory failed.' }
-
-    # Preserve initial pre-CES firewall baseline on first run, and reuse it on re-runs so rollback never restores an already-blocked state!
-    if (-not $hasExistingV4 -and -not (Test-Path -LiteralPath (Join-Path $immutableBaselineDir 'profiles.clixml'))) {
-        New-Item -ItemType Directory -Path $immutableBaselineDir -Force | Out-Null
-        foreach ($bf in @('baseline.wfw', 'profiles.clixml', 'outbound-allow.clixml', 'hyperv.clixml')) {
-            $srcBf = Join-Path $RunDir $bf
-            if (Test-Path -LiteralPath $srcBf) { Copy-Item -LiteralPath $srcBf -Destination (Join-Path $immutableBaselineDir $bf) -Force }
-        }
-    } elseif ($hasExistingV4 -and (Test-Path -LiteralPath (Join-Path $immutableBaselineDir 'profiles.clixml'))) {
-        Write-Host '[CES] Re-run detected: reusing preserved pre-CES initial firewall baseline for safe rollback.' -ForegroundColor Yellow
-        foreach ($bf in @('baseline.wfw', 'profiles.clixml', 'outbound-allow.clixml', 'hyperv.clixml')) {
-            $srcBf = Join-Path $immutableBaselineDir $bf
-            if (Test-Path -LiteralPath $srcBf) { Copy-Item -LiteralPath $srcBf -Destination (Join-Path $RunDir $bf) -Force }
-        }
-    } elseif ($hasExistingV4) {
-        Write-Warning 'Existing CES IPv4 Guard rules found without an immutable initial-baseline snapshot; rollback will use current baseline only.'
-    }
-
-    $discoveredMgmtFile = Join-Path $RunDir 'management-ips.private.json'
-    if (Test-Path -LiteralPath $discoveredMgmtFile) {
-        $discIps = @(Get-Content -LiteralPath $discoveredMgmtFile -Raw -Encoding UTF8 | ConvertFrom-Json)
-        foreach ($dip in $discIps) {
-            if ($dip -and ($allManagementIPs -notcontains [string]$dip)) {
-                $allManagementIPs += [string]$dip
-            }
-        }
-    }
 }
-$mgmtJsonPath = Join-Path $ProtectedDataDir 'management-ips.private.json'
-[IO.File]::WriteAllText($mgmtJsonPath, (ConvertTo-Json -InputObject @($allManagementIPs) -Depth 4), [Text.UTF8Encoding]::new($false))
 
-# Step 3: Compute exact CIDR-complement guard plan (using --single-hop cleanly when no upstream relay)
-$planArgs = @(
-    '-m', 'claude_env_shield', 'guard-plan',
-    '--clash-yaml', $runtimeYaml,
-    '--residential-group', $ResidentialGroup,
-    '--out-dir', $RunDir
-)
-if ($isSingleHop) {
-    $planArgs += '--single-hop'
-} else {
-    $planArgs += @('--upstream-group', $UpstreamGroup)
+# Step 3: Optionally resolve domain first-hops & auto-harden active Clash/Mihomo JS/YAML (tun.stack=mixed, CN DIRECT)
+if ($ResolveDomainHops) {
+    $planArgs = @(
+        '-m', 'claude_env_shield', 'guard-plan',
+        '--clash-yaml', $runtimeYaml,
+        '--residential-group', $ResidentialGroup,
+        '--out-dir', $RunDir,
+        '--resolve-domain-hops'
+    )
+    if ($isSingleHop) { $planArgs += '--single-hop' } else { $planArgs += @('--upstream-group', $UpstreamGroup) }
+    Invoke-Checked $PythonExe $planArgs 'Resolving domain-based first-hop hosts'
 }
-foreach ($mip in $allManagementIPs) { $planArgs += @('--management-ip', $mip) }
-if ($hasPolicy) { $planArgs += @('--app-direct-policy', $policyPath) }
-if ($ResolveDomainHops) { $planArgs += '--resolve-domain-hops' }
-Invoke-Checked $PythonExe $planArgs 'Computing exact CIDR-complement fail-closed guard plan'
 
-Copy-Item -LiteralPath (Join-Path $RunDir 'first-hops.private.json') -Destination (Join-Path $ProtectedDataDir 'first-hops.private.json') -Force
-
-# Step 4: Auto-harden active Clash/Mihomo JS/YAML & hot-reload core (BEFORE privacy/probes so dedicated listener is live!)
 $hardenArgs = @(
     '-m', 'claude_env_shield', 'clash-harden',
     '--clash-dir', $ClashDir,
@@ -431,35 +371,9 @@ if ($isSingleHop) {
 foreach ($mip in $allManagementIPs) { $hardenArgs += @('--management-ip', $mip) }
 if ($hasPolicy) { $hardenArgs += @('--app-direct-policy', $policyPath) }
 if ($ResolveDomainHops) { $hardenArgs += @('--hosts-from-plan', $RunDir) }
-Invoke-Checked $PythonExe $hardenArgs 'Auto-hardening active Clash/Mihomo JS/YAML & hot-reloading core'
+Invoke-Checked $PythonExe $hardenArgs 'Auto-hardening Clash/Mihomo (tun.stack=mixed, pinned Claude exit, CN DIRECT) & hot-reloading'
 
-# Step 4.5: Capture freshly switched DIRECT sockets (e.g. UU Remote / WeChat after hot-reload) and
-# refresh physical-block-prefixes.private.json BEFORE applying the fail-closed IPv4 firewall!
-if ($hasPolicy -and -not $SkipFirewall) {
-    Start-Sleep -Milliseconds 1500
-    $firstHopRows = @(Get-Content -LiteralPath (Join-Path $RunDir 'first-hops.private.json') -Raw -Encoding UTF8 | ConvertFrom-Json)
-    $hopFlags = @()
-    foreach ($hr in $firstHopRows) {
-        if ($hr.address) { $hopFlags += @('--first-hop', [string]$hr.address) }
-    }
-    $mgmtFlags = @()
-    foreach ($mip in $allManagementIPs) { $mgmtFlags += @('--management-ip', $mip) }
-    if ($hopFlags.Count -gt 0) {
-        $preLearnArgs = @('-m', 'claude_env_shield', 'app-direct', 'learn', '--policy', $policyPath, '--runtime-yaml', $runtimeYaml) + $hopFlags + $mgmtFlags
-        Write-Host '[CES] Pre-capturing live DIRECT App-Direct endpoints before firewall activation ...' -ForegroundColor Cyan
-        & $PythonExe @preLearnArgs | Out-Null
-        $cbArgs = @('-m', 'claude_env_shield', 'app-direct', 'compute-blocks', '--policy', $policyPath) + $hopFlags + $mgmtFlags
-        $cbRaw = & $PythonExe @cbArgs
-        if ($LASTEXITCODE -eq 0 -and $cbRaw) {
-            $cbObj = ($cbRaw -join "`n") | ConvertFrom-Json
-            if ($cbObj.prefixes -and @($cbObj.prefixes).Count -gt 0) {
-                [IO.File]::WriteAllText((Join-Path $RunDir 'physical-block-prefixes.private.json'), (ConvertTo-Json -InputObject @($cbObj.prefixes) -Depth 4), [Text.UTF8Encoding]::new($false))
-            }
-        }
-    }
-}
-
-# Step 5: Timezone & optional regional locale alignment + official Claude privacy/proxy settings
+# Step 4: Timezone & regional alignment + disable Windows Location Services + Claude privacy & directory isolation
 if (-not $SkipTimezoneAlign) {
     if ($TargetTimezone) {
         Invoke-Checked $PythonExe @('-m', 'claude_env_shield', 'align', '--tz', $TargetTimezone, '--apply') 'Aligning OS timezone'
@@ -493,7 +407,7 @@ if ($ProxyUrl -and $ProxyUrl -ne 'direct') {
 }
 Invoke-Checked $PythonExe $privArgs 'Applying Claude Code privacy, directory isolation (permissions.deny) & dedicated proxy settings'
 
-# Step 6: Apply IPv6 + IPv4 fail-closed kill-switches with watchdogs (fully idempotent on re-run!)
+# Step 5: Apply IPv6 block + Unified Claude-Scoped IPv4 physical-NIC block (DefaultOutboundAction=Allow!)
 if (-not $SkipFirewall) {
     $existingV6Active = Get-NetFirewallRule -Name 'CES-Block-Public-IPv6-Direct' -PolicyStore ActiveStore -ErrorAction SilentlyContinue
     $existingV6Persist = Get-NetFirewallRule -Name 'CES-Block-Public-IPv6-Direct' -PolicyStore PersistentStore -ErrorAction SilentlyContinue
@@ -532,87 +446,31 @@ if (-not $SkipFirewall) {
         ProxyUrl          = $ProxyUrl
         CoreProcessName   = $CoreProcessName
         TunInterfaceAlias = $TunInterfaceAlias
+        ForceReapply      = $true
     }
-    if ($hasPolicy) { $applyParams.AppDirectPolicyPath = $policyPath }
-    if ($allManagementIPs.Count -gt 0) { $applyParams.ManagementIPs = $allManagementIPs }
-    if ($hasExistingV4) { $applyParams.ForceReapply = $true }
+    if ($ExtraProtectedExes.Count -gt 0) { $applyParams.ExtraProtectedExes = $ExtraProtectedExes }
     if ($LockdownHyperV) { $applyParams.LockdownHyperV = $true }
     if ($DisableVMwareBridge) { $applyParams.DisableVMwareBridge = $true }
-    if ($AllowPrivateLan) { $applyParams.AllowPrivateLan = $true }
     & $v4Script @applyParams
-    if ($LASTEXITCODE -ne 0) { throw 'IPv4 guard apply failed (watchdog rolling back).' }
+    if ($LASTEXITCODE -ne 0) { throw 'Claude-scoped IPv4 guard apply failed (watchdog rolling back).' }
 
     & $v4Script -Mode verify -RunDir $RunDir -TunInterfaceAlias $TunInterfaceAlias
     if ($LASTEXITCODE -ne 0) {
         & $v4Script -Mode rollback -RunDir $RunDir -SkipIPv6Prerequisite
-        throw 'IPv4 guard verification failed; rolled back safely.'
-    }
-
-    # Start the App-Direct learner BEFORE the remote-safe COMMIT gate so any brand-new secondary
-    # relay IP opened by remote-control or domestic apps is learned immediately during verification!
-    $daemonScript = Join-Path $PSScriptRoot 'app-direct-daemon.ps1'
-    $daemonStartedPreCommit = $false
-    if ($hasPolicy -and -not $SkipAppDirectDaemon) {
-        $coreExe = $null
-        $coreXml = Join-Path $RunDir 'core.clixml'
-        if (Test-Path -LiteralPath $coreXml) {
-            $coreExe = (Import-Clixml $coreXml).ExecutablePath
-        }
-        if (-not $coreExe -and $runningCore -and $runningCore.ExecutablePath) {
-            $coreExe = $runningCore.ExecutablePath
-        }
-        if (-not $coreExe) {
-            $liveCore = Find-RunningProxyCore
-            if ($liveCore -and $liveCore.ExecutablePath) { $coreExe = $liveCore.ExecutablePath }
-        }
-        if (-not $coreExe) {
-            & $v4Script -Mode rollback -RunDir $RunDir -SkipIPv6Prerequisite
-            throw 'Could not resolve proxy core executable path for App-Direct daemon; rolled back safely.'
-        }
-        $daemonInterval = if ($remoteInfo.active) { 2 } else { 5 }
-        & $daemonScript -Mode install -PolicyPath $policyPath -RuntimeYaml $runtimeYaml `
-            -FirstHopsFile (Join-Path $ProtectedDataDir 'first-hops.private.json') `
-            -ManagementIPsFile $mgmtJsonPath `
-            -CoreExePath $coreExe -TunInterfaceAlias $TunInterfaceAlias -PythonExe $PythonExe -IntervalSeconds $daemonInterval
-        & $daemonScript -Mode run-once -PolicyPath $policyPath -RuntimeYaml $runtimeYaml `
-            -FirstHopsFile (Join-Path $ProtectedDataDir 'first-hops.private.json') `
-            -ManagementIPsFile $mgmtJsonPath `
-            -CoreExePath $coreExe -TunInterfaceAlias $TunInterfaceAlias -PythonExe $PythonExe | Out-Null
-        $daemonStartedPreCommit = $true
+        throw 'Claude-scoped IPv4 guard verification failed; rolled back safely.'
     }
 
     Write-Host '[CES] Verifying HTTP proxy + STUN UDP + DNS/QUIC + IPv6 block ...' -ForegroundColor Cyan
     & $PythonExe -m claude_env_shield probe --proxy-url $ProxyUrl
     if ($LASTEXITCODE -ne 0) {
-        if ($daemonStartedPreCommit) {
-            & $daemonScript -Mode uninstall -ErrorAction SilentlyContinue | Out-Null
-        }
         & $v4Script -Mode rollback -RunDir $RunDir -SkipIPv6Prerequisite
         throw 'Network probe verification failed; rolled back IPv4 guard safely.'
-    }
-
-    # Remote-Safe Commit Gate: NEVER auto-commit when active remote-control software is detected
-    # (unless -AutoCommit is explicitly passed). If remote control freezes, wait 240s for automatic rollback!
-    if ($remoteInfo.active -and -not $AutoCommit) {
-        Write-Host ''
-        Write-Host ('[CES] REMOTE-CONTROL SAFETY GATE: Active remote session detected (' + ($remoteInfo.processes -join ', ') + ').') -ForegroundColor Yellow
-        Write-Host '[CES] A 240-second dead-man-switch rollback watchdog is armed. If remote control freezes, do NOTHING to auto-rollback.' -ForegroundColor Yellow
-        Write-Host '[CES] Confirm remote control, domestic apps, and proxy all work smoothly, then type COMMIT to lock permanently.' -ForegroundColor Yellow
-        $confirmToken = Read-Host 'Type COMMIT to lock permanently (anything else rolls back immediately)'
-        if ($confirmToken -cne 'COMMIT') {
-            if ($daemonStartedPreCommit) {
-                & $daemonScript -Mode uninstall -ErrorAction SilentlyContinue | Out-Null
-            }
-            & $v4Script -Mode rollback -RunDir $RunDir -SkipIPv6Prerequisite
-            Write-Host '[CES] Rolled back IPv4 fail-closed firewall safely (COMMIT not confirmed).' -ForegroundColor Yellow
-            exit 2
-        }
     }
 
     & $v4Script -Mode commit -RunDir $RunDir
     if ($LASTEXITCODE -ne 0) { throw 'IPv4 guard commit failed.' }
 
-    # Register a lightweight SYSTEM boot/logon interface-sync task so Wintun GUID/LUID drift after reboot auto-heals!
+    # Register lightweight SYSTEM boot/logon sync task to keep physical NIC aliases & auto-updated Claude binaries synced
     $syncTaskName = 'CES-Sync-Firewall-Interfaces'
     $syncAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
         '-NoProfile -ExecutionPolicy Bypass -File "' + $v4Script + '" -Mode sync-interfaces -RunDir "' + $ProtectedDataDir + '" -TunInterfaceAlias "' + $TunInterfaceAlias + '"'
@@ -626,21 +484,19 @@ if (-not $SkipFirewall) {
     Register-ScheduledTask -TaskName $syncTaskName -Action $syncAction -Trigger @($syncTriggerBoot, $syncTriggerLogon) -Principal $syncPrincipal -Settings $syncSettings -Force | Out-Null
 }
 
-# Step 7: Refresh saved config (preserving domestic App-Direct presets) & run final 0-100 doctor report
+# Step 6: Refresh saved config & run final 0-100 health check
 $finalInitArgs = @('-m', 'claude_env_shield', 'init', '--clash-dir', $ClashDir, '--residential-group', $ResidentialGroup, '--proxy-url', $ProxyUrl, '--save')
 if (-not $isSingleHop -and $UpstreamGroup) { $finalInitArgs += @('--upstream-group', $UpstreamGroup) }
 if ($effectivePresets.Count -gt 0) { $finalInitArgs += @('--app-direct-presets', ($effectivePresets -join ',')) }
 foreach ($ex in $effectiveExtraExes) { $finalInitArgs += @('--app-direct-extra-exe', $ex) }
 & $PythonExe @finalInitArgs | Out-Null
+
 Write-Host '[CES] Running final 0-100 health check ...' -ForegroundColor Green
 & $PythonExe -m claude_env_shield doctor --clash-dir $ClashDir --residential-group $ResidentialGroup --listener-port $effectiveListenerPort --run-probes --proxy-url $ProxyUrl
-Write-Host ('[CES] Replication complete. Artifacts & backups saved in: ' + $RunDir) -ForegroundColor Green
+Write-Host ('[CES] Unified protection setup complete. Artifacts & backups saved in: ' + $RunDir) -ForegroundColor Green
 if (-not $SkipFirewall) {
     Write-Host '[CES] Full rollback commands (run as Administrator if you ever need to revert):' -ForegroundColor Yellow
     Write-Host ('  .\scripts\windows\ipv4-guard.ps1 -Mode rollback -RunDir "' + $RunDir + '"') -ForegroundColor Yellow
     Write-Host ('  .\scripts\windows\ipv6-guard.ps1 -Mode rollback -RunDir "' + $RunDir + '"') -ForegroundColor Yellow
-    if ($hasPolicy -and -not $SkipAppDirectDaemon) {
-        Write-Host '  .\scripts\windows\app-direct-daemon.ps1 -Mode uninstall' -ForegroundColor Yellow
-    }
 }
 exit 0

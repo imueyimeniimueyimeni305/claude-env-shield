@@ -118,9 +118,10 @@ def test_v110_circular_dns_deadlock_cn_rules_mihomo_party_and_flclash_no_control
     assert all("#" not in s for s in hard["dns"]["proxy-server-nameserver"])
     assert hard["dns"]["use-hosts"] is True
     assert hard["hosts"]["relay.example.invalid"] == "203.0.113.42"
-    # Payload 'direct' in DOMAIN-KEYWORD MUST NOT be corrupted; GEOIP,CN routes to Daily-Proxy (not Residential-Exit)!
+    # Payload 'direct' in DOMAIN-KEYWORD MUST NOT be corrupted; GEOIP,CN stays DIRECT (below pinned Claude domains)!
     assert "DOMAIN-KEYWORD,direct,Daily-Proxy" in hard["rules"]
-    assert "GEOIP,CN,Daily-Proxy" in hard["rules"]
+    assert "GEOIP,CN,DIRECT" in hard["rules"]
+    assert "MATCH,Residential-Exit" in hard["rules"]
     assert "DOMAIN-SUFFIX,funcaptcha.com,Residential-Exit" in hard["rules"]
     # Listener port 7898 MUST NOT be duplicated over mixed-port: 7898
     assert all(l.get("port") != 7898 for l in (hard.get("listeners") or []))
@@ -524,10 +525,10 @@ def test_v110_localized_winsock_and_firewall_script_invariants(tmp_path: Path) -
     root = Path(__file__).resolve().parent.parent
     v4_ps = (root / "scripts" / "windows" / "ipv4-guard.ps1").read_text(encoding="utf-8")
     assert "'sync-interfaces'" in v4_ps
-    assert "CES-IPv4-PrivateLAN" in v4_ps
-    # PrivateLAN must be scoped to $phys so newly plugged NICs cannot leak LAN DNS
-    idx_priv = v4_ps.index("-Name 'CES-IPv4-PrivateLAN'")
-    assert "-InterfaceAlias $phys" in v4_ps[idx_priv : idx_priv + 350]
+    assert "CES-ClaudeGuard-Block-" in v4_ps
+    # Claude-scoped physical block rules must be scoped to $PhysAdapters ($phys)
+    idx_cg = v4_ps.index("CES-ClaudeGuard-Block-LANDNS-")
+    assert "-InterfaceAlias $PhysAdapters" in v4_ps[idx_cg : idx_cg + 450]
 
     v6_ps = (root / "scripts" / "windows" / "ipv6-guard.ps1").read_text(encoding="utf-8")
     assert "socks5h://" in v6_ps

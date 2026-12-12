@@ -93,7 +93,9 @@ def test_discover_and_idempotent_js_hardening_executes_cleanly(tmp_path: Path):
     assert r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT" in out["rules"]
     assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT")
     assert out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT") < out["rules"].index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
-    assert "GEOIP,CN,Residential-Exit" in out["rules"]
+    assert "GEOIP,CN,DIRECT" in out["rules"]
+    assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index("GEOIP,CN,DIRECT")
+    assert out["tun"]["stack"] == "mixed"
     assert "GEOIP,LAN,DIRECT" in out["rules"]
     assert out["dns"]["ipv6"] is False
     assert out["tun"]["auto-route"] is True

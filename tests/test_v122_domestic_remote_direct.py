@@ -150,7 +150,7 @@ def test_v122_five_layer_clash_rule_precedence_python_and_js() -> None:
     assert rules.index(uu_rule) < rules.index(QUIC_REJECT_RULE)
     assert rules.index(wx_rule) < rules.index(QUIC_REJECT_RULE)
     assert rules.index(QUIC_REJECT_RULE) < rules.index(QUIC_8443_REJECT_RULE)
-    assert rules.index(QUIC_8443_REJECT_RULE) < rules.index("GEOIP,CN,Daily-Proxy")
+    assert rules.index(QUIC_8443_REJECT_RULE) < rules.index("GEOIP,CN,DIRECT")
 
     # 2. JS override block produces the IDENTICAL 5-layer ordering in Node VM (and is idempotent!)
     if shutil.which("node"):
@@ -349,25 +349,14 @@ def test_v122_user_config_preserves_app_direct_presets_and_cli_config_set(tmp_pa
     assert reloaded["app_direct_extra_exes"] == ["CustomCNApp.exe"]
 
 
-def test_v122_windows_scripts_atomic_app_direct_and_remote_commit_gate() -> None:
+def test_v122_windows_scripts_remote_safe_unified_invariants() -> None:
     v4_text = (REPO_ROOT / "scripts" / "windows" / "ipv4-guard.ps1").read_text(encoding="utf-8")
-    assert "[string]$AppDirectPolicyPath = ''" in v4_text
-    assert "CES-AppDirect-UDP-" in v4_text
-    assert "CES-AppDirect-TCP-" in v4_text
-    assert "@('1-52', '54-852', '854-65535')" in v4_text
-    # Atomic App-Direct rule creation MUST appear BEFORE DefaultOutboundAction Block
-    assert v4_text.index("CES-AppDirect-UDP-") < v4_text.index("-DefaultOutboundAction Block")
+    assert "CES-ClaudeGuard-Block-" in v4_text
+    assert "-DefaultOutboundAction Allow" in v4_text
+    assert "Restore-LegacyDisabledAllowRules" in v4_text
 
     rep_text = (REPO_ROOT / "scripts" / "windows" / "replicate-protection.ps1").read_text(encoding="utf-8")
     assert "Find-RunningRemoteControl" in rep_text
     assert "GameViewerServer.exe" in rep_text
     assert "[switch]$NoAutoProtectRemoteControl" in rep_text
-    assert "[switch]$AutoCommit" in rep_text
     assert "--auto-detect-remote" in rep_text
-    assert "--seed-from-runtime-yaml" in rep_text
-    assert "AppDirectPolicyPath = $policyPath" in rep_text
-    assert "REMOTE-CONTROL SAFETY GATE" in rep_text
-    assert "if ($confirmToken -cne 'COMMIT')" in rep_text
-    # Pre-commit App-Direct daemon & safety gate MUST appear BEFORE ipv4-guard commit
-    assert rep_text.index("REMOTE-CONTROL SAFETY GATE") < rep_text.index("& $v4Script -Mode commit")
-    assert rep_text.index("daemonStartedPreCommit = $true") < rep_text.index("REMOTE-CONTROL SAFETY GATE")

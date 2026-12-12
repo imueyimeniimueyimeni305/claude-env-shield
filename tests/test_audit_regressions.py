@@ -130,7 +130,8 @@ def test_clash_patcher_handles_const_main_strips_direct_and_adds_listener() -> N
     assert r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT" in out["rules"]
     assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT")
     assert out["rules"].index(r"PROCESS-PATH,C:\Apps\Weixin.exe,DIRECT") < out["rules"].index("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
-    assert "GEOIP,CN,Residential-Exit" in out["rules"]
+    assert "GEOIP,CN,DIRECT" in out["rules"]
+    assert out["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < out["rules"].index("GEOIP,CN,DIRECT")
 
 
 def test_guard_plan_does_not_exhaust_generator_iterables() -> None:

@@ -54,7 +54,9 @@ def test_harden_clash_config_rewrites_non_lan_direct_and_pins_dns():
     assert "PROCESS-NAME,TrustedApp.exe,Residential-Exit" in hardened["rules"]
     assert "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve" in hardened["rules"]
     assert "GEOIP,LAN,DIRECT,no-resolve" in hardened["rules"]
-    assert "GEOIP,CN,Residential-Exit" in hardened["rules"]
+    assert "GEOIP,CN,DIRECT" in hardened["rules"]
+    assert hardened["rules"].index("DOMAIN-SUFFIX,claude.ai,Residential-Exit") < hardened["rules"].index("GEOIP,CN,DIRECT")
+    assert hardened["tun"]["stack"] == "mixed"
     assert "DOMAIN-SUFFIX,example.com,Residential-Exit" in hardened["rules"]
     assert hardened["dns"]["ipv6"] is False
     assert hardened["dns"]["nameserver-policy"] == {}
@@ -102,7 +104,8 @@ def test_build_guard_plan_and_js_wrapper_syntax():
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout)
     assert out["rules"][0] == "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
-    assert "GEOIP,CN,Residential-Exit" in out["rules"]
+    assert "GEOIP,CN,DIRECT" in out["rules"]
+    assert out["tun"]["stack"] == "mixed"
     assert "GEOIP,LAN,DIRECT" in out["rules"]
     assert out["dns"]["ipv6"] is False
     assert out["tun"]["auto-route"] is True

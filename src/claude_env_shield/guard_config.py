@@ -284,6 +284,7 @@ def harden_clash_config(
             target_idx = _rule_action_index(parts)
             if target_idx is not None and upper_parts[target_idx] in ("DIRECT", "COMPATIBLE"):
                 is_local = _is_lan_rule(parts)
+                is_cn_domestic = _is_cn_domestic_rule(parts)
                 # Only preserve pinned non-forbidden PROCESS-PATH (NEVER browsers, Claude, shells, or PROCESS-NAME!)
                 is_scoped_proc = (
                     preserve_process_direct_rules
@@ -291,13 +292,8 @@ def harden_clash_config(
                     and len(parts) >= 3
                     and not is_forbidden_app_direct_binary(parts[1])
                 )
-                if not is_local and not is_scoped_proc:
-                    # Route CN domestic rules to non-residential proxy group (when present) so domestic traffic
-                    # does NOT pollute clean static residential exit reputation or burn residential quota!
-                    if _is_cn_domestic_rule(parts) and non_res_daily_group:
-                        parts[target_idx] = non_res_daily_group
-                    else:
-                        parts[target_idx] = residential_group
+                if not is_local and not is_cn_domestic and not is_scoped_proc:
+                    parts[target_idx] = residential_group
             rewritten.append(",".join(parts))
         return rewritten
 
@@ -412,9 +408,10 @@ def harden_clash_config(
     if pinned_hosts:
         out["hosts"] = pinned_hosts
 
-    # 3. TUN auto-route + strict-route + dns-hijack + exact /32 management exclusions + sniffer
+    # 3. TUN mixed stack + auto-route + strict-route + dns-hijack + exact /32 management exclusions + sniffer
     tun = out.setdefault("tun", {})
     tun["enable"] = True
+    tun["stack"] = "mixed"
     tun["auto-route"] = bool(enable_auto_route)
     tun["strict-route"] = True
     tun["dns-hijack"] = ["any:53", "tcp://any:53"]

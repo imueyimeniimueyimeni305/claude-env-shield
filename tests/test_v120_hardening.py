@@ -302,8 +302,9 @@ def test_v120_clash_cn_selection_mihomo_party_flclash_port_bump_and_hosts_preser
         upstream_group="Upstream-Relay",
         listener_port=7898,
     )
-    assert "GEOIP,CN,Daily-Proxy" in hardened["rules"]
-    assert "RULE-SET,cncidr,Daily-Proxy" in hardened["rules"]
+    assert "GEOIP,CN,DIRECT" in hardened["rules"]
+    assert "RULE-SET,cncidr,DIRECT" in hardened["rules"]
+    assert "MATCH,Residential-Exit" in hardened["rules"]
     assert "GEOSITE,private,DIRECT" in hardened["rules"]
     # Existing user hosts preserved even when resolved_first_hop_hosts is None!
     assert hardened["hosts"]["custom.internal.example"] == "10.0.0.5"

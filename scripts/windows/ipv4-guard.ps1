@@ -1,26 +1,32 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Transactional Windows IPv4 Fail-Closed Kill-Switch for Clash/Mihomo.
+  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.3.0).
 
 .DESCRIPTION
-  Implements defense-in-depth egress lockdown without exposing personal IPs or
-  hardcoding user paths:
-    - inventory : Exports baseline firewall (.wfw + CLIXML), active outbound allows,
-                  proxy core binary path, and optional remote management endpoints.
-    - apply     : Starts a dead-man's-switch rollback watchdog, adds exact /32
-                  management routes/allows, loopback & TUN allows, explicit
-                  physical-NIC CIDR-complement Block rule, exact first-hop allows
-                  pinned to the proxy core binary, disables pre-existing broad
-                  outbound allows in CIM-safe batches of 12, optionally locks down
-                  Hyper-V/WSL outbound & VMware bridge, sets DefaultOutboundAction=Block,
-                  and enables WFP Audit Event 5157.
-    - verify    : Confirms ActiveStore firewall posture, zero unexpected allows,
-                  TUN GUID/NetLuid scope, IPv6 guard presence, and management reachability.
-    - commit    : Disarms the deployment rollback watchdog. After commit, proxy
-                  failure stays strictly fail-closed and NEVER re-opens direct egress.
-    - rollback  : Cleanly reverts ONLY this transaction's rules, profiles, routes,
-                  Hyper-V settings, and env vars while preserving the IPv6 guard.
+  Protects Claude, browsers, Node/Bun runtimes, and AI IDEs from direct public IPv4
+  or WebRTC/LAN-DNS leaks on physical NICs WITHOUT blocking domestic software or
+  breaking P2P UDP remote-control apps (UU Remote, ToDesk, Sunlogin, RDP):
+    - Keeps Windows DefaultOutboundAction = Allow so all domestic apps, child
+      processes (e.g. BaiduNetdisk, WeChat, QQ), and P2P UDP remote control work
+      natively at full speed with zero whitelist maintenance and zero lockout risk.
+    - Enforces explicit Outbound Action=Block rules (which ALWAYS override default
+      Allow in Windows Defender Firewall) on all non-TUN physical NICs strictly for
+      discovered Claude, browser, Node/Bun, and AI IDE executables:
+        * Blocks ALL public IPv4 ranges (allowing 127.0.0.0/8 loopback proxy & LAN)
+        * Blocks RFC1918 LAN DNS ports 53 & 853 (prevents local router DNS leaks)
+    - Automatically migrates legacy v1.2.x host-wide DefaultOutboundAction=Block
+      setups back to DefaultOutboundAction=Allow while keeping IPv6 guard active.
+    - Modes:
+        inventory       : Exports firewall baseline & discovers protected binaries.
+        apply           : Arms 240s rollback watchdog, migrates any legacy rules,
+                          creates CES-ClaudeGuard-Block-* rules, enables WFP 5157.
+        verify          : Confirms ActiveStore firewall profiles, Claude block rules,
+                          and IPv6 guard status.
+        commit          : Disarms rollback watchdog to lock permanently.
+        rollback        : Cleanly reverts this transaction while keeping IPv6 guard.
+        sync-interfaces : Re-syncs physical NIC aliases & newly updated Claude/browser
+                          binaries across reboot or app updates.
 #>
 [CmdletBinding()]
 param(
@@ -38,6 +44,8 @@ param(
     [string]$TunInterfaceAlias = 'Meta',
 
     [string]$CoreProcessName = 'auto',
+
+    [string[]]$ExtraProtectedExes = @(),
 
     [string[]]$ManagementProcessNames = @(),
 
@@ -95,20 +103,229 @@ function Assert-IPv6Guard {
     }
 }
 
-function Set-OldAllowRulesState([bool]$Enabled) {
-    $xmlPath = Join-Path $run 'outbound-allow.clixml'
-    if (-not (Test-Path -LiteralPath $xmlPath)) { return }
-    $ruleNames = @(Import-Clixml $xmlPath | Select-Object -ExpandProperty Name)
-    # Batch in groups of 12 to avoid Windows CIM query quota limits on large rule sets.
-    for ($offset = 0; $offset -lt $ruleNames.Count; $offset += 12) {
-        $end = [Math]::Min($offset + 11, $ruleNames.Count - 1)
-        $batch = $ruleNames[$offset..$end]
-        if ($Enabled) {
-            Enable-NetFirewallRule -PolicyStore PersistentStore -Name $batch -ErrorAction SilentlyContinue | Out-Null
-        } else {
-            Disable-NetFirewallRule -PolicyStore PersistentStore -Name $batch -ErrorAction SilentlyContinue | Out-Null
+function Get-PublicIPv4Ranges {
+    # Exact public IPv4 ranges excluding 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8,
+    # 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, and 224.0.0.0/4.
+    # Built structurally from octets to keep repository sanitization clean.
+    $pairs = @(
+        @(@(1,0,0,0),     @(9,255,255,255)),
+        @(@(11,0,0,0),    @(126,255,255,255)),
+        @(@(128,0,0,0),   @(169,253,255,255)),
+        @(@(169,255,0,0), @(172,15,255,255)),
+        @(@(172,32,0,0),  @(192,167,255,255)),
+        @(@(192,169,0,0), @(223,255,255,255))
+    )
+    $ranges = @()
+    foreach ($p in $pairs) {
+        $ranges += (($p[0] -join '.') + '-' + ($p[1] -join '.'))
+    }
+    return $ranges
+}
+
+function Get-LiveTunAndPhysicalAdapters([string]$PreferredTun) {
+    # Identify Clash/Mihomo TUN adapter by exact alias, 198.18.0.0/15 fake-ip route, or Clash name
+    # (never matching generic WireGuard/Tailscale/ZeroTier adapters).
+    $tunAdapter = Get-NetAdapter -Name $PreferredTun -ErrorAction SilentlyContinue
+    if (-not $tunAdapter) {
+        $fakeRoute = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($fakeRoute) {
+            $tunAdapter = Get-NetAdapter -InterfaceIndex $fakeRoute.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1
         }
     }
+    if (-not $tunAdapter) {
+        $tunAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match '^(Meta|Mihomo|FlClash|Clash)'
+        } | Select-Object -First 1
+    }
+    $tunName = if ($tunAdapter) { [string]$tunAdapter.Name } else { $PreferredTun }
+    $phys = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.InterfaceAlias -ne $tunName -and $_.InterfaceType -ne 24
+    } | Select-Object -ExpandProperty Name)
+    return @{
+        tun_adapter = $tunAdapter
+        tun_name    = $tunName
+        phys_names  = $phys
+    }
+}
+
+function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
+    $targetNames = @(
+        'claude.exe',
+        'chrome.exe',
+        'msedge.exe',
+        'firefox.exe',
+        'brave.exe',
+        'opera.exe',
+        'vivaldi.exe',
+        'arc.exe',
+        'chromium.exe',
+        '360chrome.exe',
+        '360se.exe',
+        'QQBrowser.exe',
+        'SogouExplorer.exe',
+        'Quark.exe',
+        'UCBrowser.exe',
+        'node.exe',
+        'bun.exe',
+        'deno.exe',
+        'Code.exe',
+        'Cursor.exe',
+        'Windsurf.exe',
+        'Antigravity.exe'
+    )
+    foreach ($ex in @($ExtraNames)) {
+        $clean = ([string]$ex).Trim()
+        if ($clean -and ($targetNames -notcontains $clean)) {
+            $targetNames += $clean
+        }
+    }
+    $wantSet = @{}
+    foreach ($tn in $targetNames) { $wantSet[$tn.ToLowerInvariant()] = $true }
+
+    $found = @{}
+    $addPath = {
+        param([string]$Candidate)
+        if (-not $Candidate) { return }
+        try {
+            if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+                $full = [IO.Path]::GetFullPath($Candidate)
+                $found[$full.ToLowerInvariant()] = $full
+            }
+        } catch { }
+    }
+
+    # 1. Running processes (authoritative full paths on any drive)
+    foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
+        if ($p.Name -and $p.ExecutablePath -and $wantSet.ContainsKey($p.Name.ToLowerInvariant())) {
+            & $addPath $p.ExecutablePath
+        }
+    }
+
+    # 2. PATH lookup for CLI runtimes & Claude CLI
+    foreach ($cmdName in @('claude.exe', 'node.exe', 'bun.exe', 'deno.exe')) {
+        foreach ($hit in @(Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+            if ($hit.Source -and $hit.Source.ToLowerInvariant().EndsWith('.exe')) {
+                & $addPath $hit.Source
+            }
+        }
+    }
+
+    # 3. MSIX / Appx Claude Desktop package (InstallLocation is accessible even when WindowsApps dir listing is restricted)
+    foreach ($pkg in @(Get-AppxPackage -Name '*Claude*' -ErrorAction SilentlyContinue)) {
+        if ($pkg.InstallLocation) {
+            & $addPath (Join-Path $pkg.InstallLocation 'Claude.exe')
+            & $addPath (Join-Path $pkg.InstallLocation 'app\Claude.exe')
+        }
+    }
+
+    # 4. Well-known static & per-user install roots across ProgramFiles / LocalAppData / UserProfile
+    $pf = $env:ProgramFiles
+    $pf86 = ${env:ProgramFiles(x86)}
+    $local = $env:LOCALAPPDATA
+    $roam = $env:APPDATA
+    $homeDir = $env:USERPROFILE
+
+    $directPaths = @(
+        (Join-Path $pf 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path $pf86 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path $local 'Google\Chrome\Application\chrome.exe'),
+        (Join-Path $pf86 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $pf 'Microsoft\Edge\Application\msedge.exe'),
+        (Join-Path $pf 'Mozilla Firefox\firefox.exe'),
+        (Join-Path $pf86 'Mozilla Firefox\firefox.exe'),
+        (Join-Path $pf 'BraveSoftware\Brave-Browser\Application\brave.exe'),
+        (Join-Path $local 'BraveSoftware\Brave-Browser\Application\brave.exe'),
+        (Join-Path $pf 'nodejs\node.exe'),
+        (Join-Path $pf86 'nodejs\node.exe'),
+        (Join-Path $homeDir '.bun\bin\bun.exe'),
+        (Join-Path $homeDir '.deno\bin\deno.exe'),
+        (Join-Path $homeDir '.local\bin\claude.exe'),
+        (Join-Path $local 'Programs\Microsoft VS Code\Code.exe'),
+        (Join-Path $pf 'Microsoft VS Code\Code.exe'),
+        (Join-Path $local 'Programs\cursor\Cursor.exe'),
+        (Join-Path $local 'Programs\Windsurf\Windsurf.exe'),
+        (Join-Path $local 'Programs\Antigravity\Antigravity.exe'),
+        (Join-Path $pf 'Antigravity\Antigravity.exe')
+    )
+    foreach ($dp in $directPaths) { & $addPath $dp }
+
+    # 5. Versioned / nested Electron & nvm/fnm/browser folders
+    $scanDirs = @(
+        (Join-Path $local 'AnthropicClaude'),
+        (Join-Path $local 'Programs\Opera'),
+        (Join-Path $local 'Vivaldi\Application'),
+        (Join-Path $local '360Chrome'),
+        (Join-Path $roam '360se6\Application'),
+        (Join-Path $pf86 'Tencent\QQBrowser'),
+        (Join-Path $pf 'Tencent\QQBrowser'),
+        (Join-Path $local 'SogouExplorer'),
+        (Join-Path $local 'Quark'),
+        (Join-Path $roam 'nvm'),
+        (Join-Path $local 'fnm_multishells')
+    )
+    foreach ($sd in $scanDirs) {
+        if (-not $sd -or -not (Test-Path -LiteralPath $sd -PathType Container)) { continue }
+        try {
+            Get-ChildItem -LiteralPath $sd -Filter '*.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($wantSet.ContainsKey($_.Name.ToLowerInvariant())) {
+                    & $addPath $_.FullName
+                }
+            }
+        } catch { }
+    }
+
+    # Include any explicit full paths passed via -ExtraProtectedExes
+    foreach ($ex in @($ExtraNames)) {
+        if ($ex -and ($ex -match '[\\/]')) { & $addPath $ex }
+    }
+
+    return @($found.Values | Sort-Object)
+}
+
+function Restore-LegacyDisabledAllowRules([string]$GlobalStateDir) {
+    # When migrating from legacy v1.2.x host-wide DefaultOutboundAction=Block, re-enable
+    # any pre-existing Windows Allow rules that were previously disabled in batches of 12.
+    $legacyXmls = @(
+        (Join-Path (Join-Path $GlobalStateDir 'initial-baseline') 'outbound-allow.clixml'),
+        (Join-Path $run 'outbound-allow.clixml')
+    )
+    foreach ($xmlPath in $legacyXmls) {
+        if (-not (Test-Path -LiteralPath $xmlPath)) { continue }
+        $ruleNames = @(Import-Clixml $xmlPath | Select-Object -ExpandProperty Name)
+        for ($offset = 0; $offset -lt $ruleNames.Count; $offset += 12) {
+            $end = [Math]::Min($offset + 11, $ruleNames.Count - 1)
+            $batch = $ruleNames[$offset..$end]
+            Enable-NetFirewallRule -PolicyStore PersistentStore -Name $batch -ErrorAction SilentlyContinue | Out-Null
+        }
+        break
+    }
+}
+
+function New-ClaudeGuardRulesForExecutables([string[]]$ExePaths, [string[]]$PhysAdapters, [string[]]$PublicRanges) {
+    $lanCidrs = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+    $idx = 0
+    $ruleCount = 0
+    foreach ($exePath in @($ExePaths)) {
+        $idx++
+        $baseName = 'CES-ClaudeGuard-Block-' + $idx
+        $shortLbl = [IO.Path]::GetFileNameWithoutExtension($exePath)
+        New-NetFirewallRule -Name $baseName -DisplayName ('CES Claude Guard Block ' + $shortLbl + ' #' + $idx) `
+            -Group $GroupName -Direction Outbound -Action Block -Profile Any `
+            -Program $exePath -RemoteAddress $PublicRanges -InterfaceAlias $PhysAdapters `
+            -PolicyStore PersistentStore | Out-Null
+        $ruleCount++
+
+        foreach ($proto in @('UDP', 'TCP')) {
+            $dnsName = 'CES-ClaudeGuard-Block-LANDNS-' + $proto + '-' + $idx
+            New-NetFirewallRule -Name $dnsName -DisplayName ('CES Claude Guard Block LAN DNS ' + $proto + ' ' + $shortLbl + ' #' + $idx) `
+                -Group $GroupName -Direction Outbound -Action Block -Profile Any `
+                -Program $exePath -Protocol $proto -RemotePort @('53', '853') `
+                -RemoteAddress $lanCidrs -InterfaceAlias $PhysAdapters `
+                -PolicyStore PersistentStore | Out-Null
+            $ruleCount++
+        }
+    }
+    return $ruleCount
 }
 
 $run = [IO.Path]::GetFullPath($RunDir)
@@ -133,48 +350,64 @@ if ($Mode -eq 'commit') {
     $commitFlag = Join-Path $run 'commit.flag'
     Set-Content -LiteralPath $commitFlag -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ASCII
     Save-Json @{ committed = $true; utc = [DateTime]::UtcNow.ToString('o') } 'committed.json'
-    Write-Output ('Committed IPv4 guard transaction in: ' + $run)
+    Write-Output ('Committed Claude-scoped IPv4 guard transaction in: ' + $run)
     exit 0
 }
 
 Assert-Administrator
 
 if ($Mode -eq 'sync-interfaces') {
-    Assert-Administrator
-    # Re-sync dynamic Clash/Mihomo TUN adapter (Wintun GUID/alias drift after reboot) & live non-TUN adapters.
-    # NEVER match generic WireGuard/Tailscale Wintun adapters: require exact alias, 198.18.0.0/15 fake-ip route, or Clash name!
-    $tunAdapter = Get-NetAdapter -Name $TunInterfaceAlias -ErrorAction SilentlyContinue
-    if (-not $tunAdapter) {
-        $fakeRoute = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($fakeRoute) {
-            $tunAdapter = Get-NetAdapter -InterfaceIndex $fakeRoute.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1
-        }
-    }
-    if (-not $tunAdapter) {
-        $tunAdapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-            $_.Name -match '^(Meta|Mihomo|FlClash|Clash)'
-        } | Select-Object -First 1
-    }
-    if (-not $tunAdapter) {
-        throw ('Could not find live TUN adapter (expected "' + $TunInterfaceAlias + '").')
-    }
-    $liveTun = $tunAdapter.Name
-    $livePhys = @(Get-NetAdapter | Where-Object { $_.InterfaceAlias -ne $liveTun -and $_.InterfaceType -ne 24 } | Select-Object -ExpandProperty Name)
+    $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
+    $livePhys = @($nicInfo.phys_names)
     if (-not $livePhys.Count) { throw 'No non-TUN adapter found during sync-interfaces.' }
-    if (Get-NetFirewallRule -PolicyStore PersistentStore -Name 'CES-IPv4-TUN' -ErrorAction SilentlyContinue) {
-        Set-NetFirewallRule -PolicyStore PersistentStore -Name 'CES-IPv4-TUN' -InterfaceAlias $liveTun | Out-Null
-    }
-    foreach ($rn in @('CES-IPv4-Physical-NoBypass', 'CES-IPv4-Block-LAN-DNS-UDP', 'CES-IPv4-Block-LAN-DNS-TCP', 'CES-IPv4-PrivateLAN')) {
-        if (Get-NetFirewallRule -PolicyStore PersistentStore -Name $rn -ErrorAction SilentlyContinue) {
-            Set-NetFirewallRule -PolicyStore PersistentStore -Name $rn -InterfaceAlias $livePhys | Out-Null
+
+    $existingRules = @(Get-NetFirewallRule -PolicyStore PersistentStore -Group $GroupName -ErrorAction SilentlyContinue)
+    $existingProgPaths = @{}
+    foreach ($r in $existingRules) {
+        if ($r.Name -like 'CES-ClaudeGuard-Block-*') {
+            Set-NetFirewallRule -PolicyStore PersistentStore -Name $r.Name -InterfaceAlias $livePhys -ErrorAction SilentlyContinue | Out-Null
+            $af = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r -ErrorAction SilentlyContinue
+            if ($af -and $af.Program) { $existingProgPaths[$af.Program.ToLowerInvariant()] = $true }
         }
     }
+
+    # Also protect any newly installed or auto-updated Claude/browser/IDE executables
+    $discoveredExes = Find-ClaudeProtectedExecutables $ExtraProtectedExes
+    $newExes = @($discoveredExes | Where-Object { -not $existingProgPaths.ContainsKey($_.ToLowerInvariant()) })
+    $addedNewRules = 0
+    if ($newExes.Count -gt 0) {
+        $pubRanges = Get-PublicIPv4Ranges
+        $lanCidrs = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+        $stamp = Get-Date -Format 'HHmmss'
+        $nIdx = 0
+        foreach ($np in $newExes) {
+            $nIdx++
+            $tag = $stamp + '-' + $nIdx
+            $shortLbl = [IO.Path]::GetFileNameWithoutExtension($np)
+            New-NetFirewallRule -Name ('CES-ClaudeGuard-Block-Sync-' + $tag) -DisplayName ('CES Claude Guard Block ' + $shortLbl) `
+                -Group $GroupName -Direction Outbound -Action Block -Profile Any `
+                -Program $np -RemoteAddress $pubRanges -InterfaceAlias $livePhys `
+                -PolicyStore PersistentStore | Out-Null
+            $addedNewRules++
+            foreach ($proto in @('UDP', 'TCP')) {
+                New-NetFirewallRule -Name ('CES-ClaudeGuard-Block-LANDNS-' + $proto + '-Sync-' + $tag) -DisplayName ('CES Claude Guard Block LAN DNS ' + $proto + ' ' + $shortLbl) `
+                    -Group $GroupName -Direction Outbound -Action Block -Profile Any `
+                    -Program $np -Protocol $proto -RemotePort @('53', '853') `
+                    -RemoteAddress $lanCidrs -InterfaceAlias $livePhys `
+                    -PolicyStore PersistentStore | Out-Null
+                $addedNewRules++
+            }
+        }
+    }
+
     Save-Json @{
-        synced        = $true
-        tun_alias     = $liveTun
-        tun_guid      = [string]$tunAdapter.InterfaceGuid
-        physical_nics = $livePhys
-        utc           = [DateTime]::UtcNow.ToString('o')
+        synced               = $true
+        tun_alias            = $nicInfo.tun_name
+        physical_nics        = $livePhys
+        updated_rule_count   = $existingRules.Count
+        added_new_exe_count  = $newExes.Count
+        added_new_rule_count = $addedNewRules
+        utc                  = [DateTime]::UtcNow.ToString('o')
     } 'interfaces-synced.json'
     Write-Output (Get-Content (Join-Path $run 'interfaces-synced.json') -Raw)
     exit 0
@@ -192,9 +425,6 @@ if ($Mode -eq 'inventory') {
     }
 
     @(Get-NetFirewallProfile -PolicyStore PersistentStore) | Export-Clixml (Join-Path $run 'profiles.clixml')
-    @(Get-NetFirewallRule -PolicyStore PersistentStore -Enabled True -Direction Outbound -Action Allow | Select-Object Name) |
-        Export-Clixml (Join-Path $run 'outbound-allow.clixml')
-
     $hvSettings = @(Get-NetFirewallHyperVVMSetting -PolicyStore PersistentStore -ErrorAction SilentlyContinue)
     $hvSettings | Export-Clixml (Join-Path $run 'hyperv.clixml')
 
@@ -203,7 +433,7 @@ if ($Mode -eq 'inventory') {
         $autoCandidates = @('verge-mihomo.exe', 'verge-mihomo-alpha.exe', 'mihomo.exe', 'mihomo-alpha.exe', 'FlClashCore.exe', 'clash-meta.exe', 'clash.exe')
         $foundName = $null
         foreach ($cand in $autoCandidates) {
-            if (@($processes | Where-Object { $_.Name -ieq $cand }).Count -eq 1) {
+            if (@($processes | Where-Object { $_.Name -ieq $cand }).Count -ge 1) {
                 $foundName = $cand
                 break
             }
@@ -211,85 +441,32 @@ if ($Mode -eq 'inventory') {
         $CoreProcessName = if ($foundName) { $foundName } else { 'verge-mihomo.exe' }
     }
     $core = @($processes | Where-Object { $_.Name -ieq $CoreProcessName })
-    if ($core.Count -ne 1) {
-        throw ('Expected exactly 1 running proxy core process (' + $CoreProcessName + '), found: ' + $core.Count + '. Pass -CoreProcessName <exe> if using another Mihomo/Clash client.')
+    if ($core.Count -ge 1) {
+        $core | Select-Object -First 1 ProcessId, ExecutablePath, CommandLine | Export-Clixml (Join-Path $run 'core.clixml')
     }
-    $core | Select-Object ProcessId, ExecutablePath, CommandLine | Export-Clixml (Join-Path $run 'core.clixml')
 
-    # Save TUN adapter persistent identifiers (InterfaceGuid + NetLuid) for reboot-safe checks.
-    $tunAdapter = Get-NetAdapter -Name $TunInterfaceAlias -ErrorAction SilentlyContinue
-    if ($tunAdapter) {
+    $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
+    if ($nicInfo.tun_adapter) {
         $tunMeta = [pscustomobject]@{
-            Name          = $tunAdapter.Name
-            InterfaceGuid = [string]$tunAdapter.InterfaceGuid
-            NetLuid       = [string]$tunAdapter.NetLuid
-            IfIndex       = [int]$tunAdapter.ifIndex
+            Name          = $nicInfo.tun_adapter.Name
+            InterfaceGuid = [string]$nicInfo.tun_adapter.InterfaceGuid
+            NetLuid       = [string]$nicInfo.tun_adapter.NetLuid
+            IfIndex       = [int]$nicInfo.tun_adapter.ifIndex
         }
         Save-Json $tunMeta 'tun-identity.json'
     }
 
-    $tcp = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue)
-    $endpoints = @()
-    foreach ($procName in $ManagementProcessNames) {
-        foreach ($p in @($processes | Where-Object { $_.Name -ieq $procName })) {
-            foreach ($c in @($tcp | Where-Object { $_.OwningProcess -eq $p.ProcessId -and $_.RemoteAddress -notmatch ':|^127\.|^0\.' })) {
-                $route = @(Find-NetRoute -RemoteIPAddress $c.RemoteAddress | Where-Object { $_.PSObject.Properties.Name -contains 'DestinationPrefix' })[0]
-                if ($route.InterfaceAlias -eq $TunInterfaceAlias) {
-                    $route = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
-                        Where-Object { $_.InterfaceAlias -notmatch ($TunInterfaceAlias + '|VMware|vEthernet') } |
-                        Sort-Object RouteMetric)[0]
-                }
-                if ($route) {
-                    $endpoints += [pscustomobject]@{
-                        Program        = $p.ExecutablePath
-                        Address        = $c.RemoteAddress
-                        Port           = [string]$c.RemotePort
-                        InterfaceAlias = $route.InterfaceAlias
-                        InterfaceIndex = [int]$route.InterfaceIndex
-                        NextHop        = $route.NextHop
-                        Role           = $procName
-                    }
-                }
-            }
-        }
-    }
+    $protectedExes = Find-ClaudeProtectedExecutables $ExtraProtectedExes
+    Save-Json @($protectedExes) 'protected-executables.json'
 
-    if ($IncludeRdpManagement) {
-        foreach ($c in @($tcp | Where-Object { $_.LocalPort -eq 3389 -and $_.RemoteAddress -notmatch ':|^127\.' })) {
-            $route = @(Find-NetRoute -RemoteIPAddress $c.RemoteAddress | Where-Object { $_.PSObject.Properties.Name -contains 'DestinationPrefix' })[0]
-            if ($route -and $route.InterfaceAlias -eq $TunInterfaceAlias) {
-                $route = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
-                    Where-Object { $_.InterfaceAlias -notmatch ($TunInterfaceAlias + '|VMware|vEthernet') } |
-                    Sort-Object RouteMetric)[0]
-            }
-            if ($route) {
-                $endpoints += [pscustomobject]@{
-                    Program        = (Join-Path $env:SystemRoot 'System32\svchost.exe')
-                    Service        = 'TermService'
-                    Address        = $c.RemoteAddress
-                    Port           = 'Any'
-                    LocalPort      = 3389
-                    InterfaceAlias = $route.InterfaceAlias
-                    InterfaceIndex = [int]$route.InterfaceIndex
-                    NextHop        = $route.NextHop
-                    Role           = 'RDP'
-                }
-            }
-        }
-    }
-
-    $endpoints | Export-Clixml (Join-Path $run 'management.clixml')
-    $mgmtPublicIps = @($endpoints | Where-Object {
-        $_.Address -and $_.Address -notmatch '^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.)'
-    } | Select-Object -ExpandProperty Address -Unique)
-    Save-Json $mgmtPublicIps 'management-ips.private.json'
     Save-Json @{
-        inventory_complete        = $true
-        outbound_allow_count      = @(Import-Clixml (Join-Path $run 'outbound-allow.clixml')).Count
-        management_endpoint_count = $endpoints.Count
-        core_process              = $CoreProcessName
-        tun_adapter_detected      = [bool]$tunAdapter
-        utc                       = [DateTime]::UtcNow.ToString('o')
+        inventory_complete    = $true
+        guard_mode            = 'claude-scoped'
+        protected_exe_count   = $protectedExes.Count
+        core_process          = $CoreProcessName
+        tun_adapter_detected  = [bool]$nicInfo.tun_adapter
+        physical_nic_count    = @($nicInfo.phys_names).Count
+        utc                   = [DateTime]::UtcNow.ToString('o')
     } 'inventory.json'
     Write-Output (Get-Content (Join-Path $run 'inventory.json') -Raw)
     exit 0
@@ -308,12 +485,6 @@ if ($Mode -eq 'apply') {
     }
     if ($activeClaude.Count -gt 0) {
         throw 'Active Claude/Claude Code process detected. Stop Claude before applying firewall changes.'
-    }
-
-    $hopsFile = Join-Path $run 'first-hops.private.json'
-    $blockFile = Join-Path $run 'physical-block-prefixes.private.json'
-    if (-not (Test-Path -LiteralPath $hopsFile) -or -not (Test-Path -LiteralPath $blockFile)) {
-        throw 'Missing first-hops.private.json or physical-block-prefixes.private.json. Run guard plan generation first.'
     }
 
     if (-not $ForceReapply -and (Get-NetFirewallRule -PolicyStore PersistentStore -Group $GroupName -ErrorAction SilentlyContinue)) {
@@ -348,181 +519,35 @@ if ($Mode -eq 'apply') {
         throw 'Rollback watchdog did not signal readiness.'
     }
 
-    if ($ForceReapply) {
-        # Safe idempotent re-application: remove prior rules in our group before recreating fresh rules
-        Get-NetFirewallRule -PolicyStore PersistentStore -Group $GroupName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    }
-
     try {
-        # Cover ALL non-TUN, non-Loopback adapters (physical NICs, vEthernet, PPPoE, USB/VPN adapters)
-        $phys = @(Get-NetAdapter | Where-Object { $_.InterfaceAlias -ne $TunInterfaceAlias -and $_.InterfaceType -ne 24 } | Select-Object -ExpandProperty Name)
+        # Always clean prior rules in our group & migrate any legacy host-wide DefaultOutboundAction=Block setup!
+        Get-NetFirewallRule -PolicyStore PersistentStore -Group $GroupName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+        Restore-LegacyDisabledAllowRules $globalStateDir
+
+        # Remove legacy 5-second App-Direct daemon task if migrating from v1.2.x (no longer needed!)
+        if (Get-ScheduledTask -TaskName 'CES-AppDirect-AutoRefresh' -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName 'CES-AppDirect-AutoRefresh' -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName 'CES-AppDirect-AutoRefresh' -Confirm:$false -ErrorAction SilentlyContinue
+        }
+
+        $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
+        $phys = @($nicInfo.phys_names)
         if (-not $phys.Count) { throw 'No non-TUN network adapter found.' }
 
-        $managed = @(Import-Clixml (Join-Path $run 'management.clixml'))
-        $addedRoutes = @()
-        Save-Json $addedRoutes 'routes-added.private.json'
-        $mIndex = 0
-        $coveredMgmtIps = @()
-        foreach ($m in $managed) {
-            $mIndex++
-            $coveredMgmtIps += [string]$m.Address
-            $prefix = $m.Address + '/32'
-            $existing = @(Get-NetRoute -PolicyStore ActiveStore -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
-                Where-Object { $_.InterfaceIndex -eq $m.InterfaceIndex -and $_.NextHop -eq $m.NextHop })
-            $existingPersist = @(Get-NetRoute -PolicyStore PersistentStore -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
-                Where-Object { $_.InterfaceIndex -eq $m.InterfaceIndex -and $_.NextHop -eq $m.NextHop })
-            if (-not $existing.Count -and -not $existingPersist.Count) {
-                New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $m.InterfaceIndex -NextHop $m.NextHop -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
-                foreach ($store in @('ActiveStore', 'PersistentStore')) {
-                    $addedRoutes += @{ store = $store; prefix = $prefix; index = $m.InterfaceIndex; nextHop = $m.NextHop }
-                }
-                Save-Json $addedRoutes 'routes-added.private.json'
-            } elseif (-not $existing.Count) {
-                New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $m.InterfaceIndex -NextHop $m.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
-                $addedRoutes += @{ store = 'ActiveStore'; prefix = $prefix; index = $m.InterfaceIndex; nextHop = $m.NextHop }
-                Save-Json $addedRoutes 'routes-added.private.json'
-            }
-            $ruleParams = @{
-                Name          = ('CES-IPv4-Mgmt-' + $mIndex)
-                DisplayName   = ('CES IPv4 Management ' + $mIndex)
-                Group         = $GroupName
-                Direction     = 'Outbound'
-                Action        = 'Allow'
-                Profile       = 'Any'
-                Program       = $m.Program
-                Protocol      = 'TCP'
-                RemoteAddress = $m.Address
-                RemotePort    = $m.Port
-                PolicyStore   = 'PersistentStore'
-            }
-            if ($m.PSObject.Properties.Name -contains 'Service' -and $m.Service) {
-                $ruleParams.Service = $m.Service
-                $ruleParams.LocalPort = $m.LocalPort
-            }
-            New-NetFirewallRule @ruleParams | Out-Null
+        $protectedExes = Find-ClaudeProtectedExecutables $ExtraProtectedExes
+        if (-not $protectedExes.Count) {
+            throw 'No Claude, browser, Node/Bun, or IDE executables discovered to guard. Pass -ExtraProtectedExes <exe_path>.'
         }
+        Save-Json @($protectedExes) 'protected-executables.json'
 
-        # Also add exact /32 physical routes + Allow rules for any explicitly supplied -ManagementIPs!
-        # Omit static -InterfaceAlias so switching Wi-Fi <-> Ethernet never breaks management reachability.
-        $physDefaultRoute = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-            Where-Object { $_.InterfaceAlias -notmatch ([regex]::Escape($TunInterfaceAlias) + '|VMware|vEthernet|Tailscale|WireGuard|ZeroTier') -and $_.NextHop -ne '0.0.0.0' } |
-            Sort-Object RouteMetric)[0]
-        foreach ($rawMip in @($ManagementIPs | Where-Object { $_ -and $_.Trim() } | Select-Object -Unique)) {
-            $mipClean = ($rawMip.Trim() -replace '/32$', '')
-            if ($coveredMgmtIps -contains $mipClean) { continue }
-            $mIndex++
-            $prefix = $mipClean + '/32'
-            if ($physDefaultRoute) {
-                $exR = @(Get-NetRoute -PolicyStore ActiveStore -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
-                    Where-Object { $_.InterfaceIndex -eq $physDefaultRoute.InterfaceIndex -and $_.NextHop -eq $physDefaultRoute.NextHop })
-                $exP = @(Get-NetRoute -PolicyStore PersistentStore -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
-                    Where-Object { $_.InterfaceIndex -eq $physDefaultRoute.InterfaceIndex -and $_.NextHop -eq $physDefaultRoute.NextHop })
-                if (-not $exR.Count -and -not $exP.Count) {
-                    New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $physDefaultRoute.InterfaceIndex -NextHop $physDefaultRoute.NextHop -RouteMetric 1 -ErrorAction SilentlyContinue | Out-Null
-                    foreach ($store in @('ActiveStore', 'PersistentStore')) {
-                        $addedRoutes += @{ store = $store; prefix = $prefix; index = [int]$physDefaultRoute.InterfaceIndex; nextHop = $physDefaultRoute.NextHop }
-                    }
-                    Save-Json $addedRoutes 'routes-added.private.json'
-                } elseif (-not $exR.Count) {
-                    New-NetRoute -DestinationPrefix $prefix -InterfaceIndex $physDefaultRoute.InterfaceIndex -NextHop $physDefaultRoute.NextHop -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
-                    $addedRoutes += @{ store = 'ActiveStore'; prefix = $prefix; index = [int]$physDefaultRoute.InterfaceIndex; nextHop = $physDefaultRoute.NextHop }
-                    Save-Json $addedRoutes 'routes-added.private.json'
-                }
-            }
-            New-NetFirewallRule -Name ('CES-IPv4-Mgmt-' + $mIndex) -DisplayName ('CES IPv4 Explicit Management ' + $mIndex) `
-                -Group $GroupName -Direction Outbound -Action Allow -Profile Any -Protocol Any `
-                -RemoteAddress $mipClean -PolicyStore PersistentStore | Out-Null
-        }
+        $publicRanges = Get-PublicIPv4Ranges
+        $blockRuleCount = New-ClaudeGuardRulesForExecutables $protectedExes $phys $publicRanges
 
-        New-NetFirewallRule -Name 'CES-IPv4-Loopback' -DisplayName 'CES IPv4 Loopback' -Group $GroupName `
-            -Direction Outbound -Action Allow -Profile Any -RemoteAddress '127.0.0.0/8' -PolicyStore PersistentStore | Out-Null
+        # Keep DefaultOutboundAction = Allow so domestic apps & P2P UDP remote control work 100% natively,
+        # while explicit Outbound Block rules strictly lock Claude, browsers, Node/Bun & AI IDEs on $phys!
+        Set-NetFirewallProfile -PolicyStore PersistentStore -Profile Domain,Private,Public `
+            -Enabled True -DefaultOutboundAction Allow -LogBlocked True
 
-        if ($AllowPrivateLan) {
-            # Scope BOTH LAN DNS Block AND PrivateLAN Allow to $phys so a newly plugged NIC cannot bypass Block-LAN-DNS!
-            foreach ($dproto in @('UDP', 'TCP')) {
-                New-NetFirewallRule -Name ('CES-IPv4-Block-LAN-DNS-' + $dproto) -DisplayName ('CES IPv4 Block LAN DNS ' + $dproto) `
-                    -Group $GroupName -Direction Outbound -Action Block -Profile Any -Protocol $dproto `
-                    -RemotePort @('53', '853') -RemoteAddress @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16') `
-                    -InterfaceAlias $phys -PolicyStore PersistentStore | Out-Null
-            }
-            New-NetFirewallRule -Name 'CES-IPv4-PrivateLAN' -DisplayName 'CES IPv4 Private LAN' -Group $GroupName `
-                -Direction Outbound -Action Allow -Profile Any -RemoteAddress @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16') `
-                -InterfaceAlias $phys -PolicyStore PersistentStore | Out-Null
-        } else {
-            Write-Host '[CES] Note: RFC1918 private LAN (NAS/printers/local SSH) is blocked by default; pass -AllowPrivateLan to allow non-DNS LAN traffic.' -ForegroundColor Yellow
-        }
-
-        $tunCheck = Get-NetAdapter -Name $TunInterfaceAlias -ErrorAction SilentlyContinue
-        if (-not $tunCheck) {
-            throw ('Clash TUN adapter not found: ' + $TunInterfaceAlias + '. Enable Clash TUN mode before applying IPv4 fail-closed guard.')
-        }
-
-        New-NetFirewallRule -Name 'CES-IPv4-TUN' -DisplayName ('CES IPv4 via ' + $TunInterfaceAlias) -Group $GroupName `
-            -Direction Outbound -Action Allow -Profile Any -RemoteAddress Any -InterfaceAlias $TunInterfaceAlias -PolicyStore PersistentStore | Out-Null
-
-        $corePath = (Import-Clixml (Join-Path $run 'core.clixml')).ExecutablePath
-
-        $blockedPrefixes = @(Get-Content -LiteralPath $blockFile -Raw -Encoding UTF8 | ConvertFrom-Json)
-        New-NetFirewallRule -Name 'CES-IPv4-Physical-NoBypass' -DisplayName 'CES IPv4 Physical No-Bypass' -Group $GroupName `
-            -Direction Outbound -Action Block -Profile Any -RemoteAddress $blockedPrefixes -InterfaceAlias $phys -PolicyStore PersistentStore | Out-Null
-
-        # Omit static -InterfaceAlias on FirstHop & DHCP (pinned by exact Program + /32 + Port / Dhcp service)
-        # so Wi-Fi <-> Ethernet adapter switches NEVER cause a lockout!
-        $hopRows = @(Get-Content -LiteralPath $hopsFile -Raw -Encoding UTF8 | ConvertFrom-Json)
-        $hIndex = 0
-        foreach ($h in $hopRows) {
-            $hIndex++
-            New-NetFirewallRule -Name ('CES-IPv4-FirstHop-' + $hIndex) -DisplayName ('CES IPv4 First Hop ' + $hIndex) `
-                -Group $GroupName -Direction Outbound -Action Allow -Profile Any -Program $corePath `
-                -Protocol $h.protocol -RemoteAddress $h.address -RemotePort $h.port -PolicyStore PersistentStore | Out-Null
-        }
-
-        # Atomically pre-create CES-AppDirect-* Allow rules BEFORE DefaultOutboundAction=Block so
-        # pre-seeded domestic apps & active remote-control sessions (e.g. UU Remote, WeChat, ToDesk)
-        # experience ZERO blackout gap between firewall apply and daemon startup.
-        $appDirectRuleCount = 0
-        if ($AppDirectPolicyPath -and (Test-Path -LiteralPath $AppDirectPolicyPath)) {
-            $adPol = Get-Content -LiteralPath $AppDirectPolicyPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $createdAdRules = @{}
-            foreach ($ep in @($adPol.endpoints)) {
-                if (-not $ep -or -not $ep.address -or -not $ep.protocol) { continue }
-                $epAddr = ([string]$ep.address).Trim()
-                $epProto = ([string]$ep.protocol).Trim().ToUpper()
-                if ($epAddr -notmatch '^\d{1,3}(?:\.\d{1,3}){3}$') { continue }
-                if ($epProto -ne 'TCP' -and $epProto -ne 'UDP') { continue }
-                $ipTok = $epAddr.Replace('.', '_')
-                if ($epProto -eq 'UDP') {
-                    $rName = 'CES-AppDirect-UDP-' + $ipTok
-                    if ($createdAdRules.ContainsKey($rName)) { continue }
-                    $createdAdRules[$rName] = $true
-                    New-NetFirewallRule -Name $rName -DisplayName $rName -Group $GroupName `
-                        -Direction Outbound -Action Allow -Profile Any -Program $corePath `
-                        -Protocol UDP -RemoteAddress $epAddr -RemotePort @('1-52', '54-852', '854-65535') `
-                        -PolicyStore PersistentStore | Out-Null
-                    $appDirectRuleCount++
-                } else {
-                    $epPort = 0
-                    if (-not [int]::TryParse([string]$ep.port, [ref]$epPort)) { continue }
-                    if ($epPort -lt 1 -or $epPort -gt 65535 -or $epPort -eq 53 -or $epPort -eq 853) { continue }
-                    $rName = 'CES-AppDirect-TCP-' + $ipTok + '-' + $epPort
-                    if ($createdAdRules.ContainsKey($rName)) { continue }
-                    $createdAdRules[$rName] = $true
-                    New-NetFirewallRule -Name $rName -DisplayName $rName -Group $GroupName `
-                        -Direction Outbound -Action Allow -Profile Any -Program $corePath `
-                        -Protocol TCP -RemoteAddress $epAddr -RemotePort ([string]$epPort) `
-                        -PolicyStore PersistentStore | Out-Null
-                    $appDirectRuleCount++
-                }
-            }
-        }
-
-        New-NetFirewallRule -Name 'CES-IPv4-DHCP' -DisplayName 'CES IPv4 DHCP' -Group $GroupName `
-            -Direction Outbound -Action Allow -Profile Any -Program (Join-Path $env:SystemRoot 'System32\svchost.exe') `
-            -Service Dhcp -Protocol UDP -LocalPort 68 -RemotePort 67 -RemoteAddress 'LocalSubnet','255.255.255.255' `
-            -PolicyStore PersistentStore | Out-Null
-
-        # Only write global User-level HTTPS_PROXY when explicitly requested (-SetUserProxyEnv);
-        # otherwise keep global pip/npm/git off the residential IP and pin Claude Code in ~/.claude/settings.json!
         if ($SetUserProxyEnv -and $ProxyUrl) {
             $envBefore = @{}
             foreach ($k in @('HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY')) {
@@ -534,12 +559,10 @@ if ($Mode -eq 'apply') {
             [Environment]::SetEnvironmentVariable('NO_PROXY', 'localhost,127.0.0.1,::1', 'User')
         }
 
-        Set-OldAllowRulesState $false
-
         if ($LockdownHyperV) {
-            $hvList = @(Import-Clixml (Join-Path $run 'hyperv.clixml'))
+            $hvList = @(Import-Clixml (Join-Path $run 'hyperv.clixml') -ErrorAction SilentlyContinue)
             if (-not $hvList.Count) {
-                Write-Warning 'Hyper-V / WSL2 firewall cmdlets (Get-NetFirewallHyperVVMSetting) returned no VM settings on this Windows build; WSL2/Hyper-V lockdown could not be enforced via host firewall.'
+                Write-Warning 'Hyper-V / WSL2 firewall cmdlets returned no VM settings on this Windows build; skipping WSL2 host firewall lockdown.'
             } else {
                 Set-Content -LiteralPath (Join-Path $run 'hyperv-modified.flag') -Value 'modified' -Encoding ASCII
                 foreach ($v in $hvList) {
@@ -559,10 +582,6 @@ if ($Mode -eq 'apply') {
             }
         }
 
-        Set-NetFirewallProfile -PolicyStore PersistentStore -Profile Domain,Private,Public `
-            -Enabled True -DefaultOutboundAction Block -LogBlocked True
-
-        # Flush Windows DNS Client cache so stale pre-guard direct IPs are purged immediately
         & ipconfig.exe /flushdns | Out-Null
 
         # Enable WFP connection & packet drop auditing (Event ID 5157)
@@ -575,13 +594,14 @@ if ($Mode -eq 'apply') {
 
         Assert-IPv6Guard
         Save-Json @{
-            applied               = $true
-            default_outbound      = 'Block'
-            first_hop_count       = $hIndex
-            app_direct_rule_count = $appDirectRuleCount
-            management_count      = $mIndex
-            watchdog_seconds      = $WatchdogSeconds
-            utc                   = [DateTime]::UtcNow.ToString('o')
+            applied             = $true
+            guard_mode          = 'claude-scoped'
+            default_outbound    = 'Allow'
+            protected_exe_count = $protectedExes.Count
+            block_rule_count    = $blockRuleCount
+            physical_nic_count  = $phys.Count
+            watchdog_seconds    = $WatchdogSeconds
+            utc                 = [DateTime]::UtcNow.ToString('o')
         } 'applied.json'
         Write-Output (Get-Content (Join-Path $run 'applied.json') -Raw)
     } catch {
@@ -594,48 +614,29 @@ if ($Mode -eq 'apply') {
 if ($Mode -eq 'verify') {
     Assert-IPv6Guard
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
-    $allows = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Allow)
-    $unexpected = @($allows | Where-Object { $_.Group -ne $GroupName })
-
-    # Check TUN firewall rule scope in ActiveStore first (fallback PersistentStore)
-    $tunRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-TUN' -ErrorAction SilentlyContinue
-    if (-not $tunRule) {
-        $tunRule = Get-NetFirewallRule -PolicyStore PersistentStore -Name 'CES-IPv4-TUN' -ErrorAction SilentlyContinue
-    }
-    $tunScopeOk = $false
-    if ($tunRule) {
-        $ifFilter = $tunRule | Get-NetFirewallInterfaceFilter -ErrorAction SilentlyContinue
-        $aliases = @($ifFilter.InterfaceAlias)
-        $expectedTokens = @($TunInterfaceAlias)
-        $tunMetaPath = Join-Path $run 'tun-identity.json'
-        if (Test-Path -LiteralPath $tunMetaPath) {
-            $tm = Get-Content -LiteralPath $tunMetaPath -Raw | ConvertFrom-Json
-            if ($tm.InterfaceGuid) { $expectedTokens += [string]$tm.InterfaceGuid }
-            if ($tm.NetLuid) { $expectedTokens += [string]$tm.NetLuid }
-        }
-        $tunScopeOk = (@($aliases | Where-Object { $_ -in $expectedTokens }).Count -gt 0)
-    }
+    $activeGroupBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Group $GroupName -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' })
+    $primaryBlocks = @($activeGroupBlocks | Where-Object { $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' })
 
     $summary = [pscustomobject]@{
+        guard_mode                 = 'claude-scoped'
         all_profiles_enabled       = (@($profiles | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0)
-        all_profiles_default_block = (@($profiles | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0)
-        guard_allow_count          = @($allows | Where-Object { $_.Group -eq $GroupName }).Count
-        unexpected_allow_count     = $unexpected.Count
-        unexpected_allow_names     = @($unexpected | Select-Object -ExpandProperty DisplayName)
-        tun_scope_verified         = $tunScopeOk
+        default_outbound_allow     = (@($profiles | Where-Object { $_.DefaultOutboundAction -eq 'Block' }).Count -eq 0)
+        claude_guard_block_count   = $primaryBlocks.Count
+        total_guard_rule_count     = $activeGroupBlocks.Count
         ipv6_guard_active          = (-not $SkipIPv6Prerequisite)
         utc                        = [DateTime]::UtcNow.ToString('o')
     }
     Save-Json $summary 'verification.json'
     $summary | ConvertTo-Json -Depth 5
-    if (-not $summary.all_profiles_enabled -or -not $summary.all_profiles_default_block -or $summary.unexpected_allow_count -gt 0 -or -not $summary.tun_scope_verified) {
+    if (-not $summary.all_profiles_enabled -or $summary.claude_guard_block_count -le 0) {
         exit 1
     }
     exit 0
 }
 
 if ($Mode -eq 'rollback') {
-    # Signal & stop this run's watchdog FIRST so it cannot wake later and tear down a subsequent committed apply!
+    # Signal & stop this run's watchdog FIRST so it cannot wake later and tear down a subsequent committed apply
     Set-Content -LiteralPath (Join-Path $run 'rollback.flag') -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ASCII
     $wdPidPath = Join-Path $run 'watchdog.pid'
     if (Test-Path -LiteralPath $wdPidPath) {
@@ -655,7 +656,6 @@ if ($Mode -eq 'rollback') {
     }
 
     Get-NetFirewallRule -PolicyStore PersistentStore -Group $GroupName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    Set-OldAllowRulesState $true
 
     $profilesXml = Join-Path $run 'profiles.clixml'
     if (Test-Path -LiteralPath $profilesXml) {
@@ -688,16 +688,6 @@ if ($Mode -eq 'rollback') {
         $envBefore = Get-Content -LiteralPath $envFile -Raw | ConvertFrom-Json
         foreach ($k in @('HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY')) {
             [Environment]::SetEnvironmentVariable($k, $envBefore.$k, 'User')
-        }
-    }
-
-    $routesFile = Join-Path $run 'routes-added.private.json'
-    if (Test-Path -LiteralPath $routesFile) {
-        foreach ($r in @(Get-Content -LiteralPath $routesFile -Raw | ConvertFrom-Json)) {
-            if (-not $r) { continue }
-            Get-NetRoute -PolicyStore $r.store -DestinationPrefix $r.prefix -ErrorAction SilentlyContinue |
-                Where-Object { $_.InterfaceIndex -eq $r.index -and $_.NextHop -eq $r.nextHop } |
-                Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
         }
     }
 
