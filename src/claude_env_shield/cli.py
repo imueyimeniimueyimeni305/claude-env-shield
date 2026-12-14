@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.3.2."""
+"""Command-line interface for claude-env-shield v1.3.3."""
 
 from __future__ import annotations
 
@@ -446,6 +446,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--management-ip", action="append", default=[])
     p_ch.add_argument("--app-direct-policy", default=None, help="Optional AppDirectPolicy JSON for PROCESS-PATH rules.")
     p_ch.add_argument("--no-auto-route", action="store_true")
+    p_ch.add_argument(
+        "--no-cn-direct",
+        action="store_true",
+        help="Skip auto-injecting GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN DIRECT rules even when local geo DBs exist.",
+    )
     p_ch.add_argument("--listener-port", type=int, default=None, help="Dedicated loopback residential mixed port (default: auto or 7898).")
     p_ch.add_argument("--resolve-domain-hops", action="store_true", help="Resolve domain-based first-hop proxies into pinned hosts: mappings.")
     p_ch.add_argument("--hosts-from-plan", default=None, help="Reuse pre-resolved first-hops.private.json (or guard-plan dir) to avoid split DNS drift.")
@@ -1066,6 +1071,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 listener_port=ctx["listener_port"] if ctx["listener_port"] is not None else 7898,
                 resolve_domain_hops=args.resolve_domain_hops,
                 hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
+                auto_cn_direct=not args.no_cn_direct,
                 apply=args.apply,
                 hot_reload=not args.no_reload,
             )

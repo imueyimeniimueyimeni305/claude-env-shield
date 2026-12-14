@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v132_version_win10_hyperv_guard_gitattributes_and_cmd_crlf() -> None:
-    assert __version__ == "1.3.2"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 3, 2)
 
     v4_ps = (REPO_ROOT / "scripts" / "windows" / "ipv4-guard.ps1").read_text(encoding="utf-8")
     assert "Get-Command Get-NetFirewallHyperVVMSetting" in v4_ps

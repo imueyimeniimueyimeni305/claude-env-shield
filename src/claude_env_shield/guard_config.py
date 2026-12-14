@@ -231,6 +231,56 @@ def _safe_int_port(val: Any) -> int:
         return -1
 
 
+def _insert_missing_cn_direct_rules(
+    rules: Sequence[str],
+    *,
+    inject_geosite: bool = False,
+    inject_geoip: bool = False,
+) -> List[str]:
+    """Idempotently insert missing CN domestic DIRECT rules immediately before MATCH,...
+
+    Only injects rules whose underlying geo database was confirmed present on disk:
+      - GEOSITE,cn,DIRECT       (requires inject_geosite=True, i.e. geosite.dat present)
+      - DOMAIN-SUFFIX,cn,DIRECT (added whenever either inject_geosite or inject_geoip is True)
+      - GEOIP,CN,DIRECT         (requires inject_geoip=True, i.e. geoip.dat / Country.mmdb / geoip.metadb present)
+
+    Never duplicates existing GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN rules (including
+    variants like GEOIP,CN,DIRECT,no-resolve). Always inserts strictly before MATCH,...
+    so top-pinned AI/Cloudflare/Stripe/OAuth/STUN and QUIC reject rules remain higher priority.
+    """
+    out = list(rules)
+    if not inject_geosite and not inject_geoip:
+        return out
+
+    existing_keys = set()
+    for r in out:
+        parts = [p.strip() for p in str(r).split(",")]
+        if len(parts) >= 2:
+            existing_keys.add((parts[0].upper(), parts[1].lower()))
+
+    to_add: List[str] = []
+    if inject_geosite and ("GEOSITE", "cn") not in existing_keys:
+        to_add.append("GEOSITE,cn,DIRECT")
+    if (inject_geosite or inject_geoip) and ("DOMAIN-SUFFIX", "cn") not in existing_keys:
+        to_add.append("DOMAIN-SUFFIX,cn,DIRECT")
+    if inject_geoip and ("GEOIP", "cn") not in existing_keys:
+        to_add.append("GEOIP,CN,DIRECT")
+
+    if not to_add:
+        return out
+
+    match_idx: Optional[int] = None
+    for idx, r in enumerate(out):
+        head = str(r).split(",", 1)[0].strip().upper()
+        if head == "MATCH":
+            match_idx = idx
+            break
+
+    if match_idx is not None:
+        return out[:match_idx] + to_add + out[match_idx:]
+    return out + to_add
+
+
 def harden_clash_config(
     cfg: Dict[str, Any],
     *,
@@ -243,6 +293,8 @@ def harden_clash_config(
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
     listener_port: Optional[int] = 7898,
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
+    inject_cn_geosite: bool = False,
+    inject_cn_geoip: bool = False,
 ) -> Dict[str, Any]:
     """Return a hardened copy of a Clash/Mihomo config dict (supports both chained and single-hop setups)."""
     out = copy.deepcopy(cfg)
@@ -407,6 +459,12 @@ def harden_clash_config(
                     preserved_app_rules.append(r_clean)
                 continue
             remaining_rules.append(r_clean)
+
+        remaining_rules = _insert_missing_cn_direct_rules(
+            remaining_rules,
+            inject_geosite=inject_cn_geosite,
+            inject_geoip=inject_cn_geoip,
+        )
 
         all_app_direct_rules = explicit_app_rules + preserved_app_rules
         if all_app_direct_rules:

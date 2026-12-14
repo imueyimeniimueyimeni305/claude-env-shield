@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.3.2）
+# claude-env-shield（中文说明 · v1.3.3）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@
 
 ---
 
-## `v1.3.2` 全景能力矩阵
+## `v1.3.3` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -25,7 +25,7 @@
 | **4. 物理定位关闭 + Claude 目录隔离 + 备份清理** | 默认纯只读审计；**自动检查并支持一键关闭系统物理定位服务**（Windows 注册表 + `lfsvc` 服务、macOS `locationd`、Linux `geoclue`），防止 Wi-Fi BSSID 定位泄露；隔离浏览器槽位默认写入 `geolocation=2`（全局拒绝网页定位）并清理 Claude 历史定位授权；**自动在 `~/.claude/settings.json` 写入 `permissions.deny` 隔离规则**，禁止 Claude Code 读取微信/QQ/钉钉/飞书/网盘数据、宿主浏览器配置、`.ssh`/`.aws` 与 `.ces-backups`；`~/.claude.json` 字段级擦除、**SHA-256 备份 + 回收站**一键还原 | `ces privacy audit`、`ces privacy apply`、`ces privacy isolate-dirs --apply`、`ces privacy disable-location --apply`、`ces clean --apply`、`ces restore` |
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
 | **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台的修复命令；Clash 启动配置 / 合成配置 / 在线内核三方漂移对比；纯 Python RFC 5389 STUN UDP 与 HTTP 代理（或透明 VPN 直连）出口 SHA-256 哈希一致性验证；脱敏 ASN 与归属地区/时区比对；语义级 Anthropic 边缘探测（精准区分真 `api.anthropic.com` 403/451、地区封禁与 WAF 1020 硬拒绝 vs Python 无头探针触发的 `claude.ai` 常规 `cf-mitigated: challenge`，消除干净住宅 IP 误扣 25 分假红）；**401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
-| **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写脚本与 YAML，强制切换 `tun.stack: mixed`（消除 `gvisor` 吞吐卡顿）；最顶层锁死 Claude / Anthropic / Stripe / Cloudflare / STUN 走静态住宅出口 + 专用 `127.0.0.1:7898` 监听，同时**原生保留 `GEOIP,CN,DIRECT` / `GEOSITE,cn,DIRECT`** 与运行中远程控制 `PROCESS-PATH`（让百度网盘全部子进程、微信、QQ、UU远程等所有国内软件天然直连，无需逐个配白名单）；DNS 仍全程走海外 DoH 零泄露；实时检测冲突游戏加速器与国产/内置浏览器 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
+| **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写脚本与 YAML，强制切换 `tun.stack: mixed`（消除 `gvisor` 吞吐卡顿）；最顶层锁死 Claude / Anthropic / Stripe / Cloudflare / STUN 走静态住宅出口 + 专用 `127.0.0.1:7898` 监听，**并在检测到本地 `geosite.dat` / `geoip.dat`（或 `Country.mmdb` / `geoip.metadb`）时自动在 `MATCH` 前幂等补齐缺失的 `GEOSITE,cn,DIRECT`、`DOMAIN-SUFFIX,cn,DIRECT`、`GEOIP,CN,DIRECT`**（支持 `--no-cn-direct` 关闭），同时原生保留运行中远程控制 `PROCESS-PATH` 直连，让国内网站、百度网盘全子进程、微信、QQ、UU远程天然直连，DNS 全程走海外加密 DoH 零泄露；实时检测冲突游戏加速器与国产/内置浏览器 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
 | **8. 统一 Claude 精准断网锁 + 本地 Web 控制台** | **一套统一标准适配所有 Windows 电脑（含远程控制主机）**：保持系统 `DefaultOutboundAction = Allow`（所有国内软件与 UU远程/ToDesk/向日葵/RDP 原生 P2P UDP 100% 满速直连、永不断远程、无需 5 秒白名单守护），仅对 **Claude CLI/Desktop、全部浏览器、Node/Bun 与主流 IDE（VS Code/Cursor/Windsurf）** 在物理网卡挂显式公网 IPv4 + 局域网 DNS `Block` 规则（`CES-ClaudeGuard-Block-*`）并保留全局公网 IPv6 阻断（`CES-Block-Public-IPv6-Direct`），且自动无损迁移旧版全机阻断防火墙；**macOS `pf`** 与 **Linux `nftables`** 断网锁；仅监听 `127.0.0.1` 的暗色 Web 面板与 AI Agent Skill | `scripts/windows/replicate-protection.ps1`、`scripts/windows/ipv4-guard.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
 
 ---

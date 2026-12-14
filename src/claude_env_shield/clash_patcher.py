@@ -44,6 +44,53 @@ MARKER_BEGIN = "// CES_CLASH_HARDEN_V1_BEGIN"
 MARKER_END = "// CES_CLASH_HARDEN_V1_END"
 
 
+def detect_clash_geo_databases(*search_dirs: Optional[Path]) -> Dict[str, Any]:
+    """Detect whether local Mihomo/Clash geo databases exist in the config directory.
+
+    Only non-empty files count so zero-byte failed downloads never trigger invalid GEOSITE/GEOIP rules.
+    """
+    seen: set[str] = set()
+    dirs: List[Path] = []
+    for d in search_dirs:
+        if d is None:
+            continue
+        key = str(d)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(d)
+
+    geosite_file: Optional[Path] = None
+    geoip_file: Optional[Path] = None
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        if geosite_file is None:
+            for name in ("geosite.dat", "GeoSite.dat"):
+                cand = d / name
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        geosite_file = cand
+                        break
+                except OSError:
+                    continue
+        if geoip_file is None:
+            for name in ("geoip.dat", "GeoIP.dat", "Country.mmdb", "geoip.metadb", "GeoIP.metadb"):
+                cand = d / name
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        geoip_file = cand
+                        break
+                except OSError:
+                    continue
+
+    return {
+        "has_geosite": geosite_file is not None,
+        "has_geoip": geoip_file is not None,
+        "geosite_file": str(geosite_file) if geosite_file is not None else None,
+        "geoip_file": str(geoip_file) if geoip_file is not None else None,
+    }
+
+
 def discover_active_clash_verge_files(clash_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Inspect any Clash/Mihomo client directory (Verge Rev, Nyanpasu, Mihomo Party, FlClash, standalone Mihomo)."""
     from .discovery import discover_proxy_installation
@@ -103,6 +150,11 @@ def discover_active_clash_verge_files(clash_dir: Optional[Path] = None) -> Dict[
                     seen_paths.add(str(spath))
                     active_scripts.append(spath)
 
+    geo_dbs = detect_clash_geo_databases(
+        cdir,
+        runtime_yaml.parent if runtime_yaml is not None else None,
+    )
+
     return {
         "clash_dir": str(cdir),
         "proxy_client": disc.get("proxy_client"),
@@ -112,6 +164,7 @@ def discover_active_clash_verge_files(clash_dir: Optional[Path] = None) -> Dict[
         "runtime_yaml": str(runtime_yaml) if runtime_yaml.is_file() else None,
         "has_profiles_yaml": profiles_yaml.is_file(),
         "active_js_scripts": [str(p) for p in active_scripts],
+        "geo_databases": geo_dbs,
     }
 
 
@@ -124,10 +177,12 @@ def build_hardening_js_block(
     enable_auto_route: bool = True,
     listener_port: Optional[int] = 7898,
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
+    inject_cn_geosite: bool = False,
+    inject_cn_geoip: bool = False,
 ) -> str:
     """Build an idempotent fail-closed JS wrapper with strict CIDR LAN check, QUIC reject,
-    AI/Cloudflare/Stripe/OAuth/STUN pinning ABOVE App-Direct PROCESS-PATH rules, circular-safe DoH,
-    strict-route & sniffer."""
+    AI/Cloudflare/Stripe/OAuth/STUN pinning ABOVE App-Direct PROCESS-PATH rules, optional
+    geo-verified CN website direct rules before MATCH, circular-safe DoH, strict-route & sniffer."""
     mgmt_cidrs = sorted({f"{ipaddress.IPv4Address(str(ip).strip())}/32" for ip in management_ips})
     app_rules = [
         f"PROCESS-PATH,{str(p).strip()},DIRECT"
@@ -138,6 +193,13 @@ def build_hardening_js_block(
     pinned_quic_rules = build_pinned_domain_quic_reject_rules()
     pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
     global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
+    cn_direct_rules: List[str] = []
+    if inject_cn_geosite:
+        cn_direct_rules.append("GEOSITE,cn,DIRECT")
+    if inject_cn_geosite or inject_cn_geoip:
+        cn_direct_rules.append("DOMAIN-SUFFIX,cn,DIRECT")
+    if inject_cn_geoip:
+        cn_direct_rules.append("GEOIP,CN,DIRECT")
     lport_js = str(int(listener_port)) if listener_port is not None else "null"
     hosts_map: Dict[str, Any] = {}
     if resolved_first_hop_hosts:
@@ -184,6 +246,7 @@ def build_hardening_js_block(
         f"    const PINNED_DOMAINS = {json.dumps(pinned_domain_rules, ensure_ascii=False)};\n"
         f"    const GLOBAL_QUIC_REJECT = {json.dumps(global_quic_rules, ensure_ascii=False)};\n"
         f"    const APP_DIRECT_RULES = {json.dumps(app_rules, ensure_ascii=False)};\n"
+        f"    const CN_DIRECT_RULES = {json.dumps(cn_direct_rules, ensure_ascii=False)};\n"
         f"    const TRUSTED_PROC_NAMES = new Set({json.dumps(trusted_proc_names, ensure_ascii=False)});\n"
         f"    const LISTENER_PORT = {lport_js};\n"
         f"    const FIRST_HOP_HOSTS = {json.dumps(hosts_map, ensure_ascii=False)};\n"
@@ -270,6 +333,27 @@ def build_hardening_js_block(
         "        promotedProcRules.push(r);\n"
         "      } else {\n"
         "        remainingRules.push(r);\n"
+        "      }\n"
+        "    }\n"
+        "    if (CN_DIRECT_RULES.length > 0) {\n"
+        "      const existingCnKeys = new Set();\n"
+        "      for (const r of remainingRules) {\n"
+        "        const ps = String(r).split(',').map((s) => s.trim());\n"
+        "        if (ps.length >= 2) {\n"
+        "          existingCnKeys.add(`${ps[0].toUpperCase()}|${ps[1].toLowerCase()}`);\n"
+        "        }\n"
+        "      }\n"
+        "      const missingCn = CN_DIRECT_RULES.filter((r) => {\n"
+        "        const ps = String(r).split(',').map((s) => s.trim());\n"
+        "        return !existingCnKeys.has(`${ps[0].toUpperCase()}|${ps[1].toLowerCase()}`);\n"
+        "      });\n"
+        "      if (missingCn.length > 0) {\n"
+        "        const matchIdx = remainingRules.findIndex((r) => String(r).split(',')[0].trim().toUpperCase() === 'MATCH');\n"
+        "        if (matchIdx >= 0) {\n"
+        "          remainingRules.splice(matchIdx, 0, ...missingCn);\n"
+        "        } else {\n"
+        "          remainingRules.push(...missingCn);\n"
+        "        }\n"
         "      }\n"
         "    }\n"
         "    const allDirectProcRules = [...APP_DIRECT_RULES, ...promotedProcRules];\n"
@@ -398,6 +482,7 @@ def hot_harden_clash_verge(
     listener_port: Optional[int] = 7898,
     resolve_domain_hops: bool = False,
     hosts_from_plan: Optional[Path] = None,
+    auto_cn_direct: bool = True,
     apply: bool = False,
     hot_reload: bool = True,
     client: Optional[ClashClient] = None,
@@ -480,12 +565,25 @@ def hot_harden_clash_verge(
         except Exception:
             pass
 
+    geo_dbs = discovered.get("geo_databases") or {}
+    inject_cn_geosite = bool(auto_cn_direct and geo_dbs.get("has_geosite"))
+    inject_cn_geoip = bool(auto_cn_direct and geo_dbs.get("has_geoip"))
+    planned_cn_rules: List[str] = []
+    if inject_cn_geosite:
+        planned_cn_rules.append("GEOSITE,cn,DIRECT")
+    if inject_cn_geosite or inject_cn_geoip:
+        planned_cn_rules.append("DOMAIN-SUFFIX,cn,DIRECT")
+    if inject_cn_geoip:
+        planned_cn_rules.append("GEOIP,CN,DIRECT")
+
     summary: Dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
         "discovered": discovered,
         "residential_group": residential_group,
         "upstream_group": upstream_group,
         "enable_auto_route": enable_auto_route,
+        "auto_cn_direct": auto_cn_direct,
+        "auto_cn_direct_rules": planned_cn_rules,
         "management_ip_count": len(mgmt_list),
         "app_direct_binary_count": len(app_paths),
         "resolved_first_hop_domains": sorted(resolved_hosts_map.keys()),
@@ -509,6 +607,8 @@ def hot_harden_clash_verge(
         enable_auto_route=enable_auto_route,
         listener_port=listener_port,
         resolved_first_hop_hosts=resolved_hosts_map or None,
+        inject_cn_geosite=inject_cn_geosite,
+        inject_cn_geoip=inject_cn_geoip,
     )
 
     try:
@@ -578,6 +678,8 @@ def hot_harden_clash_verge(
                 preserve_process_direct_rules=True,
                 listener_port=listener_port,
                 resolved_first_hop_hosts=resolved_hosts_map or None,
+                inject_cn_geosite=inject_cn_geosite,
+                inject_cn_geoip=inject_cn_geoip,
             )
             tx.snapshot_copy(yp, scope="clash-harden", note=f"Pre-harden {yp.name}")
             atomic_write_text(yp, yaml.safe_dump(hardened, allow_unicode=True, sort_keys=False))
