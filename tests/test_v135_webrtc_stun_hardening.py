@@ -62,7 +62,7 @@ def _eval_js_main(js_path: Path, input_cfg: dict) -> dict:
 
 
 def test_v135_version_and_clash_stun_precedence_python_and_js(tmp_path: Path) -> None:
-    assert __version__ == "1.3.5"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 3, 5)
 
     stun_hosts = {h for h, _ in probes.DEFAULT_STUN_SERVERS}
     assert {"stun.cloudflare.com", "stun.l.google.com", "stun.qq.com", "stun.miwifi.com"}.issubset(stun_hosts)

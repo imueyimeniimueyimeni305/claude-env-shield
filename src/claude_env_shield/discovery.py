@@ -34,6 +34,7 @@ def candidate_proxy_client_dirs(
             ("clash-nyanpasu", base / "clash-nyanpasu", ("clash-config.yaml", "clash-verge.yaml", "config.yaml")),
             ("clash-nyanpasu", base / "Clash Nyanpasu" / "config", ("clash-config.yaml", "clash-verge.yaml", "config.yaml")),
             ("mihomo-party", base / "mihomo-party", ("work/config.yaml", "config.yaml")),
+            ("mihomo-party", base / "clash-party", ("work/config.yaml", "config.yaml")),
             ("flclash", base / "com.follow" / "clash", ("config.yaml",)),
             ("flclash", base / "com.follow.clash", ("config.yaml",)),
             ("mihomo", h / ".config" / "mihomo", ("config.yaml",)),
@@ -46,6 +47,7 @@ def candidate_proxy_client_dirs(
             ("clash-nyanpasu", app_sup / "clash-nyanpasu", ("clash-config.yaml", "clash-verge.yaml", "config.yaml")),
             ("clash-nyanpasu", app_sup / "Clash Nyanpasu", ("clash-config.yaml", "clash-verge.yaml", "config.yaml")),
             ("mihomo-party", app_sup / "mihomo-party", ("work/config.yaml", "config.yaml")),
+            ("mihomo-party", app_sup / "clash-party", ("work/config.yaml", "config.yaml")),
             ("flclash", app_sup / "com.follow.clash", ("config.yaml",)),
             ("mihomo", h / ".config" / "mihomo", ("config.yaml",)),
             ("clash", h / ".config" / "clash", ("config.yaml",)),
@@ -57,6 +59,7 @@ def candidate_proxy_client_dirs(
         ("clash-verge", xdg / "clash-verge", ("clash-verge.yaml", "config.yaml")),
         ("clash-nyanpasu", xdg / "clash-nyanpasu", ("clash-config.yaml", "clash-verge.yaml", "config.yaml")),
         ("mihomo-party", xdg / "mihomo-party", ("work/config.yaml", "config.yaml")),
+        ("mihomo-party", xdg / "clash-party", ("work/config.yaml", "config.yaml")),
         ("flclash", xdg / "com.follow.clash", ("config.yaml",)),
         ("mihomo", xdg / "mihomo", ("config.yaml",)),
         ("clash", xdg / "clash", ("config.yaml",)),
@@ -81,7 +84,7 @@ def discover_proxy_installation(
                 rt = p
                 break
         dir_low = str(clash_dir).lower()
-        if (clash_dir / "work" / "config.yaml").is_file() or "mihomo-party" in dir_low:
+        if (clash_dir / "work" / "config.yaml").is_file() or "mihomo-party" in dir_low or "clash-party" in dir_low:
             client_id = "mihomo-party"
             mode = "mihomo"
         elif "com.follow.clash" in dir_low or "com.follow" in dir_low or "flclash" in dir_low:

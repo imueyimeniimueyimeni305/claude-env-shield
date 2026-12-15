@@ -683,6 +683,8 @@ def run_doctor(
             startup_yaml=st_target if st_target != rt_target else None,
             residential_group=eff_res_group,
             expected_listener_port=eff_lport,
+            check_kernel_tun=(home is None),
+            platform_name=plat,
         )
 
     eff_lang = "" if expected_lang.strip().lower() == "auto" else expected_lang.strip()
@@ -869,13 +871,38 @@ def run_doctor(
             )
 
     for drift in clash_info.get("drift_findings", []):
-        pts = 20 if ("direct_fallback" in drift or "tun_disabled" in drift or "mode_not_rule" in drift) else 12
-        penalize(
-            f"clash:{drift}",
-            pts,
-            f"Clash runtime configuration drift detected: {drift}.",
-            "Re-synthesize/reload your Clash/Mihomo config (e.g. `ces clash-harden --apply`) and verify with `ces doctor`.",
+        pts = (
+            20
+            if (
+                "direct_fallback" in drift
+                or "tun_disabled" in drift
+                or "mode_not_rule" in drift
+                or "kernel_tun_route_inactive" in drift
+            )
+            else 12
         )
+        if drift == "kernel_tun_route_inactive":
+            drift_summary = (
+                "Clash YAML says tun.enable=true, but the live OS kernel routing table has NO active Clash TUN route "
+                "(only HTTP System Proxy is active; WebRTC UDP, DNS, and direct TCP will bypass Clash!)."
+            )
+            drift_fix = (
+                "Enable Clash Verge Rev Service Mode and toggle TUN off/on; verify with `netstat -rn -f inet | grep -E '198\\.18|utun'`."
+                if plat == "darwin"
+                else "Enable Clash Service Mode and toggle TUN off/on so the kernel TUN route (198.18.0.0/15) is active."
+            )
+        elif drift in ("stun_preceded_by_direct_rules", "stun_udp_guard_missing_with_direct_rules"):
+            drift_summary = (
+                f"Clash WebRTC STUN leak risk ({drift}): broad domestic/domain DIRECT rules can capture domestic STUN UDP before STUN guard rules."
+            )
+            drift_fix = "Run `ces clash-harden --apply` (v1.3.5+ pins DOMAIN-KEYWORD,stun & UDP 3478/19302 ABOVE website DIRECT rules while preserving WeChat/QQ/Feishu/DingTalk)."
+        elif drift == "live_core_unreachable" and (clash_info.get("live_core") or {}).get("socket_requires_root"):
+            drift_summary = "Clash Unix controller socket exists but denied non-root access (Service Mode socket permissions)."
+            drift_fix = "Enable localhost `external-controller: 127.0.0.1:9097` in Clash config.yaml or re-run `ces doctor` with sudo."
+        else:
+            drift_summary = f"Clash runtime configuration drift detected: {drift}."
+            drift_fix = "Re-synthesize/reload your Clash/Mihomo config (e.g. `ces clash-harden --apply`) and verify with `ces doctor`."
+        penalize(f"clash:{drift}", pts, drift_summary, drift_fix)
 
     fw_guard: Optional[Dict[str, Any]] = {"skipped": True} if skip_firewall else None
     if home is None and not skip_firewall:

@@ -73,7 +73,7 @@ DASHBOARD_HTML = """<!doctype html>
 </header>
 <main>
   <section class="card wide">
-    <h2>Environment Health Score <span class="muted">Zero raw IPs / secrets exposed</span></h2>
+    <h2>Environment Health Score <span id="scoreModeBadge" class="pill">Offline local score (run probes for full score)</span></h2>
     <div class="score-box">
       <div id="scoreRing" class="score-ring">--</div>
       <div id="scoreDetails" style="flex:1">Loading doctor report...</div>
@@ -127,23 +127,40 @@ async function getJSON(url) {
   return await r.json();
 }
 function esc(s){ return String(s||'').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
-async function loadDoctor() {
-  try {
-    const d = await getJSON('/api/doctor');
-    document.getElementById('ver').textContent = 'v' + (d.version || '');
-    const h = d.health || {score:0, grade:'?', deductions:[]};
-    const ring = document.getElementById('scoreRing');
-    ring.textContent = h.score + ' / ' + h.grade;
-    ring.className = 'score-ring ' + (h.score >= 85 ? 'ok' : h.score >= 65 ? 'warn' : 'bad');
-    if (!h.deductions || !h.deductions.length) {
-      document.getElementById('scoreDetails').innerHTML = '<div class="pill ok">All local checks aligned</div>';
+function renderDoctor(d) {
+  document.getElementById('ver').textContent = 'v' + (d.version || '');
+  const h = d.health || {score:0, grade:'?', deductions:[]};
+  const ring = document.getElementById('scoreRing');
+  ring.textContent = h.score + ' / ' + h.grade;
+  ring.className = 'score-ring ' + (h.score >= 85 ? 'ok' : h.score >= 65 ? 'warn' : 'bad');
+  const mb = document.getElementById('scoreModeBadge');
+  if (mb) {
+    if (d.probes_included) {
+      mb.textContent = 'Live network-probed score (zero raw IPs exposed)';
+      mb.className = 'pill ' + (h.score >= 85 ? 'ok' : 'bad');
     } else {
-      document.getElementById('scoreDetails').innerHTML = '<ul>' + h.deductions.map(x =>
-        `<li><strong>-${x.points}</strong> [${esc(x.code)}] ${esc(x.summary)}<br/><span class="muted">Fix: <code>${esc(x.fix_hint)}</code></span></li>`
-      ).join('') + '</ul>';
+      mb.textContent = 'Offline local score only — click "Run Live Network Probes" for full score';
+      mb.className = 'pill';
     }
+  }
+  if (!h.deductions || !h.deductions.length) {
+    document.getElementById('scoreDetails').innerHTML = d.probes_included
+      ? '<div class="pill ok">All local &amp; live network checks passed (100 / A)</div>'
+      : '<div class="pill ok">Local checks aligned (run live network probes to verify TUN/WebRTC/DNS/IPv6)</div>';
+  } else {
+    document.getElementById('scoreDetails').innerHTML = '<ul>' + h.deductions.map(x =>
+      `<li><strong>-${x.points}</strong> [${esc(x.code)}] ${esc(x.summary)}<br/><span class="muted">Fix: <code>${esc(x.fix_hint)}</code></span></li>`
+    ).join('') + '</ul>';
+  }
+}
+async function loadDoctor(withProbes = false) {
+  try {
+    const d = await getJSON('/api/doctor' + (withProbes ? '?probes=1' : ''));
+    renderDoctor(d);
+    return d;
   } catch (e) {
     document.getElementById('scoreDetails').innerHTML = '<div class="pill bad">Error: ' + esc(e.message) + '</div>';
+    return null;
   }
 }
 async function loadAudit() {
@@ -188,9 +205,18 @@ async function runProbes() {
   b.textContent = 'Running...';
   b.className = 'pill';
   try {
-    const res = await getJSON('/api/probe');
-    b.textContent = res.webrtc_udp_matches_proxy ? 'WebRTC Aligned' : 'Check Needed';
-    b.className = 'pill ' + (res.webrtc_udp_matches_proxy ? 'ok' : 'bad');
+    const doc = await loadDoctor(true);
+    const res = (doc && doc.network_probes) ? doc.network_probes : await getJSON('/api/probe');
+    if (res.webrtc_udp_ip_mismatch_leak || (res.direct_ipv4_probe && res.direct_ipv4_probe.direct_ipv4_bypass_detected)) {
+      b.textContent = 'LEAK DETECTED';
+      b.className = 'pill bad';
+    } else if (res.webrtc_udp_matches_proxy) {
+      b.textContent = 'WebRTC Aligned';
+      b.className = 'pill ok';
+    } else {
+      b.textContent = 'STUN Timed Out (TCP-only / Check FW)';
+      b.className = 'pill';
+    }
     document.getElementById('probePre').textContent = JSON.stringify(res, null, 2);
   } catch (e) {
     b.textContent = 'Probe Failed';
@@ -287,6 +313,8 @@ def build_dashboard_handler(
             if parsed.path == "/api/doctor":
                 from .user_config import resolve_runtime_context
 
+                qs = urllib.parse.parse_qs(parsed.query)
+                want_probes = (qs.get("probes") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 ctx = resolve_runtime_context(
                     cli_proxy_url=proxy_url if proxy_url not in (None, "", "auto") else None,
                     home=home,
@@ -300,10 +328,11 @@ def build_dashboard_handler(
                     proxy_url=ctx["proxy_url"] or "auto",
                     proxy_mode=ctx["proxy_mode"],
                     skip_firewall=ctx["firewall_mode"] in ("off", "advisory"),
-                    run_probes=False,
+                    run_probes=want_probes,
                     home=home,
                 )
                 rep["version"] = __version__
+                rep["probes_included"] = want_probes
                 self._send_json(rep)
                 return
             if parsed.path == "/api/ban-ledger":
@@ -342,6 +371,7 @@ def build_dashboard_handler(
                     run_network_probes(
                         proxy_url=ctx["proxy_url"] or "direct",
                         proxy_mode=ctx["proxy_mode"],
+                        check_direct_ipv4=ctx["proxy_mode"] in ("clash-verge", "mihomo"),
                     )
                 )
                 return

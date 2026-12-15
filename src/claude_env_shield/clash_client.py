@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
+import subprocess
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 
 import yaml
@@ -91,6 +93,197 @@ def discover_live_windows_mihomo_pipes() -> List[str]:
     return sorted(set(matches), key=_priority)
 
 
+def discover_live_unix_mihomo_sockets(extra_dirs: Sequence[Path] = ()) -> List[str]:
+    """Enumerate active local Unix domain sockets belonging to Clash Verge / Mihomo controllers.
+
+    macOS / Linux counterpart to `discover_live_windows_mihomo_pipes()`: prevents false
+    `live_core_unreachable` (-12) when `clash-verge.yaml` retains a stale socket path while
+    Clash Verge Rev / Mihomo Service Mode is listening on a live socket under `/tmp/verge`,
+    `/tmp`, `/var/tmp`, `$TMPDIR`, or the client config directory.
+    """
+    if sys.platform == "win32":
+        return []
+    scan_dirs: List[Path] = [
+        Path("/tmp/verge"),
+        Path("/tmp"),
+        Path("/var/tmp/verge"),
+        Path("/var/tmp"),
+        Path("/run"),
+    ]
+    tmp_env = (os.environ.get("TMPDIR") or "").strip()
+    if tmp_env:
+        scan_dirs.append(Path(tmp_env))
+        scan_dirs.append(Path(tmp_env) / "verge")
+    for d in extra_dirs:
+        if d is not None:
+            scan_dirs.append(Path(d))
+
+    seen_dirs: set[str] = set()
+    matches: List[str] = []
+    for d in scan_dirs:
+        dkey = str(d)
+        if dkey in seen_dirs:
+            continue
+        seen_dirs.add(dkey)
+        try:
+            if not d.is_dir():
+                continue
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            low = entry.name.lower()
+            if not any(tok in low for tok in ("verge-mihomo", "mihomo", "clash-verge", "clash_verge", "clash-meta", "flclash", "clash")):
+                continue
+            if any(skip in low for skip in ("log", "event", "mutex", "lock")):
+                continue
+            try:
+                st = entry.stat()
+                if stat.S_ISSOCK(st.st_mode):
+                    matches.append(str(entry))
+            except OSError:
+                continue
+
+    def _priority(sock_str: str) -> tuple[int, str]:
+        low = Path(sock_str).name.lower()
+        if "verge-mihomo-production" in low:
+            return (0, sock_str)
+        if "verge-mihomo" in low and "sidecar" not in low:
+            return (1, sock_str)
+        if "verge-mihomo" in low:
+            return (2, sock_str)
+        if "mihomo" in low:
+            return (3, sock_str)
+        if "clash-verge" in low or "clash_verge" in low:
+            return (4, sock_str)
+        return (5, sock_str)
+
+    return sorted(set(matches), key=_priority)
+
+
+def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
+    """Read-only, zero-privilege inspection of the live OS kernel routing table for Clash TUN.
+
+    Catches the classic macOS/Windows failure mode where `clash-verge.yaml` says `tun.enable: true`
+    on disk while the OS kernel has NO active Clash TUN route (only HTTP System Proxy is working).
+    """
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        try:
+            proc = subprocess.run(
+                ["netstat", "-rn", "-f", "inet"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return {"checked": False, "platform": plat, "reason": "netstat_failed"}
+            fake_ip_if: Optional[str] = None
+            split_if: Optional[str] = None
+            for raw_ln in proc.stdout.splitlines():
+                cols = raw_ln.split()
+                if len(cols) < 2:
+                    continue
+                dest = cols[0]
+                utun_hit = next((c for c in cols[1:] if re.fullmatch(r"utun\d+", c)), None)
+                if not utun_hit:
+                    continue
+                if dest.startswith("198.18"):
+                    fake_ip_if = utun_hit
+                elif dest in ("0/1", "128.0/1", "default"):
+                    split_if = split_if or utun_hit
+            tun_if = fake_ip_if or split_if
+            return {
+                "checked": True,
+                "platform": plat,
+                "kernel_tun_route_active": bool(tun_if),
+                "tun_interface": tun_if,
+                "fake_ip_route_active": bool(fake_ip_if),
+                "default_split_route_active": bool(split_if),
+            }
+        except Exception as exc:
+            return {"checked": False, "platform": plat, "reason": type(exc).__name__}
+
+    if plat.startswith("linux"):
+        try:
+            p1 = subprocess.run(
+                ["ip", "-4", "route", "show", "198.18.0.0/15"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            p2 = subprocess.run(
+                ["ip", "-4", "route", "show", "0.0.0.0/1"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if p1.returncode != 0 and p2.returncode != 0:
+                return {"checked": False, "platform": plat, "reason": "ip_route_failed"}
+
+            def _extract_dev(out: str) -> Optional[str]:
+                for ln in out.splitlines():
+                    toks = ln.split()
+                    if "dev" in toks:
+                        i = toks.index("dev")
+                        if i + 1 < len(toks):
+                            return toks[i + 1]
+                return None
+
+            fake_dev = _extract_dev(p1.stdout)
+            split_dev = _extract_dev(p2.stdout)
+            tun_dev = fake_dev or (
+                split_dev
+                if split_dev and re.match(r"^(Meta|Mihomo|FlClash|clash\d*|utun\d*|tun\d*)$", split_dev, re.I)
+                else None
+            )
+            return {
+                "checked": True,
+                "platform": plat,
+                "kernel_tun_route_active": bool(tun_dev),
+                "tun_interface": tun_dev,
+                "fake_ip_route_active": bool(fake_dev),
+                "default_split_route_active": bool(split_dev),
+            }
+        except Exception as exc:
+            return {"checked": False, "platform": plat, "reason": type(exc).__name__}
+
+    if plat == "win32":
+        try:
+            proc = subprocess.run(
+                ["route", "print", "198.18.0.0"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=5,
+            )
+            if proc.returncode != 0:
+                return {"checked": False, "platform": plat, "reason": "route_print_failed"}
+            has_fake_ip = any(
+                "198.18.0.0" in ln and ("255.254.0.0" in ln or "255.255.0.0" in ln)
+                for ln in proc.stdout.splitlines()
+            )
+            return {
+                "checked": True,
+                "platform": plat,
+                "kernel_tun_route_active": has_fake_ip,
+                "fake_ip_route_active": has_fake_ip,
+            }
+        except Exception as exc:
+            return {"checked": False, "platform": plat, "reason": type(exc).__name__}
+
+    return {"checked": False, "platform": plat, "reason": "unsupported_platform"}
+
+
+def _normalize_unix_socket_path(raw: Optional[str]) -> str:
+    s = str(raw or "").strip()
+    if s.lower().startswith("unix://"):
+        s = s[7:]
+    if s.startswith("~"):
+        s = os.path.expanduser(s)
+    return s
+
+
 class ClashClient:
     """Minimal Mihomo / Clash controller client supporting Windows Named Pipe, Unix Domain Socket, and localhost HTTP."""
 
@@ -102,25 +295,57 @@ class ClashClient:
         http_controller: Optional[str] = None,
         secret: str = "",
         timeout: float = 10.0,
+        extra_socket_dirs: Sequence[Path] = (),
     ) -> None:
         self.pipe_path = (pipe_path or "").strip()
-        self.unix_socket = (unix_socket or "").strip()
+        self.unix_socket = _normalize_unix_socket_path(unix_socket)
         self.http_controller = (http_controller or "").strip()
         self._secret = str(secret or "")
         self.timeout = timeout
+        self._extra_socket_dirs: Tuple[Path, ...] = tuple(Path(d) for d in extra_socket_dirs if d is not None)
 
     @classmethod
     def from_runtime_yaml(cls, runtime_yaml: Path) -> "ClashClient":
         cfg = load_yaml_file(runtime_yaml)
-        pipe = str(cfg.get("external-controller-pipe") or "")
-        unix_sock = str(cfg.get("external-controller-unix") or "")
-        ctrl = str(cfg.get("external-controller") or "")
-        secret = str(cfg.get("secret") or "")
+        pipe = str(cfg.get("external-controller-pipe") or "").strip()
+        unix_sock = _normalize_unix_socket_path(cfg.get("external-controller-unix"))
+        ctrl = str(cfg.get("external-controller") or "").strip()
+        secret = str(cfg.get("secret") or "").strip()
+
+        # Also inspect sibling config.yaml (Clash Verge Rev often stores external-controller / secret there
+        # even when a user's JS override script rebuilds clash-verge.yaml without copying controller fields!)
+        sibling_cfg_path = runtime_yaml.parent / "config.yaml"
+        if sibling_cfg_path != runtime_yaml and sibling_cfg_path.is_file():
+            try:
+                scfg = load_yaml_file(sibling_cfg_path, allow_empty=True)
+                if not pipe:
+                    pipe = str(scfg.get("external-controller-pipe") or "").strip()
+                if not unix_sock:
+                    unix_sock = _normalize_unix_socket_path(scfg.get("external-controller-unix"))
+                if not ctrl:
+                    ctrl = str(scfg.get("external-controller") or "").strip()
+                if not secret:
+                    secret = str(scfg.get("secret") or "").strip()
+            except Exception:
+                pass
+
+        # On macOS / Linux, if YAML lacks both unix_socket & HTTP controller, try live socket discovery
+        if sys.platform != "win32" and not unix_sock and not ctrl:
+            live_socks = discover_live_unix_mihomo_sockets(extra_dirs=[runtime_yaml.parent])
+            if live_socks:
+                unix_sock = live_socks[0]
+
         if not pipe and not unix_sock and not ctrl:
             raise ValueError(
                 "Neither external-controller-pipe, external-controller-unix, nor external-controller is set in runtime config."
             )
-        return cls(pipe_path=pipe, unix_socket=unix_sock, http_controller=ctrl, secret=secret)
+        return cls(
+            pipe_path=pipe,
+            unix_socket=unix_sock,
+            http_controller=ctrl,
+            secret=secret,
+            extra_socket_dirs=(runtime_yaml.parent,),
+        )
 
     def request(
         self,
@@ -149,6 +374,17 @@ class ClashClient:
             try:
                 return self._request_unix(method, path, payload)
             except OSError:
+                # Fallback-discover live macOS/Linux Clash Verge Rev / Mihomo Unix sockets when YAML retains stale path
+                orig_sock = self.unix_socket
+                for cand_sock in discover_live_unix_mihomo_sockets(extra_dirs=self._extra_socket_dirs):
+                    if cand_sock == orig_sock:
+                        continue
+                    try:
+                        self.unix_socket = cand_sock
+                        return self._request_unix(method, path, payload)
+                    except Exception:
+                        continue
+                self.unix_socket = orig_sock
                 if not self.http_controller:
                     raise
         if self.http_controller:
@@ -426,6 +662,8 @@ def inspect_clash_runtime_state(
     startup_yaml: Optional[Path] = None,
     residential_group: str = "Residential-Exit",
     expected_listener_port: Optional[int] = 7898,
+    check_kernel_tun: bool = False,
+    platform_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compare startup YAML, synthesized runtime YAML, and live Mihomo controller state.
 
@@ -549,6 +787,13 @@ def inspect_clash_runtime_state(
     elif not result["runtime_file"]["tun_auto_route"]:
         result["drift_findings"].append("runtime_tun_auto_route_disabled")
 
+    # Verify live OS kernel TUN routing table (catches macOS/Win "YAML says tun.enable=true but TUN route is dead!")
+    if check_kernel_tun and result["runtime_file"]["tun_enable"]:
+        ktun = inspect_os_tun_route(platform_name=platform_name)
+        result["kernel_tun"] = ktun
+        if ktun.get("checked") and not ktun.get("kernel_tun_route_active"):
+            result["drift_findings"].append("kernel_tun_route_inactive")
+
     if startup_yaml and startup_yaml.is_file():
         st_cfg = load_yaml_file(startup_yaml)
         st_tun = st_cfg.get("tun") or {}
@@ -580,10 +825,23 @@ def inspect_clash_runtime_state(
                 )
 
     # Query live Mihomo controller (read-only)
+    sibling_ctl_cfg = False
+    sib_p = runtime_yaml.parent / "config.yaml"
+    if sib_p != runtime_yaml and sib_p.is_file():
+        try:
+            sib_d = load_yaml_file(sib_p, allow_empty=True)
+            sibling_ctl_cfg = bool(
+                sib_d.get("external-controller")
+                or sib_d.get("external-controller-pipe")
+                or sib_d.get("external-controller-unix")
+            )
+        except Exception:
+            pass
     has_controller_cfg = bool(
         rt_cfg.get("external-controller")
         or rt_cfg.get("external-controller-pipe")
         or rt_cfg.get("external-controller-unix")
+        or sibling_ctl_cfg
     )
     try:
         client = ClashClient.from_runtime_yaml(runtime_yaml)
@@ -619,6 +877,7 @@ def inspect_clash_runtime_state(
         result["live_core"] = {
             "reachable": False,
             "error_type": type(exc).__name__,
+            **({"socket_requires_root": True} if isinstance(exc, PermissionError) else {}),
         }
         if has_controller_cfg:
             result["drift_findings"].append("live_core_unreachable")
