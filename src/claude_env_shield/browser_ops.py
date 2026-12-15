@@ -606,6 +606,12 @@ def all_chromium_user_data_roots(
                 ("opera", roam / "Opera Software" / "Opera Stable"),
                 ("opera-gx", roam / "Opera Software" / "Opera GX Stable"),
                 *[("arc", p / "LocalCache" / "Local" / "Arc" / "User Data") for p in arc_pkgs],
+                # Electron desktop apps with embedded Chromium webviews (strictly surgical Claude-only scrub!)
+                ("electron:codex", roam / "Codex"),
+                ("electron:chatgpt", roam / "ChatGPT"),
+                ("electron:cursor", roam / "Cursor"),
+                ("electron:windsurf", roam / "Windsurf"),
+                ("electron:antigravity", roam / "Antigravity"),
             ]
         )
     elif plat == "darwin":
@@ -615,12 +621,19 @@ def all_chromium_user_data_roots(
                 ("chrome", app_sup / "Google" / "Chrome"),
                 ("chrome-beta", app_sup / "Google" / "Chrome Beta"),
                 ("chrome-canary", app_sup / "Google" / "Chrome Canary"),
+                ("chromium", app_sup / "Chromium"),
                 ("edge", app_sup / "Microsoft Edge"),
                 ("edge-beta", app_sup / "Microsoft Edge Beta"),
                 ("brave", app_sup / "BraveSoftware" / "Brave-Browser"),
                 ("arc", app_sup / "Arc" / "User Data"),
                 ("vivaldi", app_sup / "Vivaldi"),
                 ("opera", app_sup / "com.operasoftware.Opera"),
+                # Electron desktop apps with embedded Chromium webviews (strictly surgical Claude-only scrub!)
+                ("electron:codex", app_sup / "Codex"),
+                ("electron:chatgpt", app_sup / "ChatGPT"),
+                ("electron:cursor", app_sup / "Cursor"),
+                ("electron:windsurf", app_sup / "Windsurf"),
+                ("electron:antigravity", app_sup / "Antigravity"),
             ]
         )
     else:
@@ -636,6 +649,11 @@ def all_chromium_user_data_roots(
                 ("brave", xdg / "BraveSoftware" / "Brave-Browser"),
                 ("vivaldi", xdg / "vivaldi"),
                 ("opera", xdg / "opera"),
+                ("electron:codex", xdg / "Codex"),
+                ("electron:chatgpt", xdg / "ChatGPT"),
+                ("electron:cursor", xdg / "Cursor"),
+                ("electron:windsurf", xdg / "Windsurf"),
+                ("electron:antigravity", xdg / "Antigravity"),
             ]
         )
 
@@ -658,12 +676,24 @@ def _iter_chromium_profiles(root: Path) -> List[Path]:
             prof.name in ("Default", "Guest Profile") or prof.name.startswith("Profile ")
         ):
             out.append(prof)
-    # Opera Stable / Opera GX store Cookies, History, Preferences directly under the user-data root
+    # Opera Stable / Opera GX & Electron apps (Codex, Cursor, Antigravity, ChatGPT) store
+    # Cookies, IndexedDB, Local Storage directly under the user-data root and/or Partitions/*
     if not out and any(
         (root / marker).exists()
-        for marker in ("Preferences", "History", "Cookies", Path("Network") / "Cookies", "Local Storage")
+        for marker in ("Preferences", "History", "Cookies", Path("Network") / "Cookies", "Local Storage", "IndexedDB")
     ):
         out.append(root)
+    part_dir = root / "Partitions"
+    if part_dir.is_dir():
+        try:
+            for psub in sorted(part_dir.iterdir()):
+                if psub.is_dir() and any(
+                    (psub / marker).exists()
+                    for marker in ("Cookies", Path("Network") / "Cookies", "Local Storage", "IndexedDB", "WebStorage")
+                ):
+                    out.append(psub)
+        except OSError:
+            pass
     return out
 
 

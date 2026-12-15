@@ -463,6 +463,7 @@ def audit_native_messaging_hosts(
     *, home: Optional[Path] = None, platform_name: Optional[str] = None
 ) -> List[Dict[str, Any]]:
     """Audit browser NativeMessagingHosts manifests/registry keys referencing Claude/Anthropic."""
+    explicit_home = home is not None
     home = home or Path.home()
     plat = platform_name or sys.platform
     findings: List[Dict[str, Any]] = []
@@ -477,7 +478,11 @@ def audit_native_messaging_hosts(
             ]
             subkeys = [
                 r"Software\Google\Chrome\NativeMessagingHosts",
+                r"Software\Chromium\NativeMessagingHosts",
                 r"Software\Microsoft\Edge\NativeMessagingHosts",
+                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+                r"Software\Vivaldi\NativeMessagingHosts",
+                r"Software\Opera Software\NativeMessagingHosts",
                 r"Software\Mozilla\NativeMessagingHosts",
                 r"Software\WOW6432Node\Google\Chrome\NativeMessagingHosts",
                 r"Software\WOW6432Node\Microsoft\Edge\NativeMessagingHosts",
@@ -517,29 +522,62 @@ def audit_native_messaging_hosts(
         return findings
     else:
         if plat == "darwin":
+            app_sup = home / "Library" / "Application Support"
             dirs = [
-                home / "Library" / "Application Support" / "Google" / "Chrome" / "NativeMessagingHosts",
-                home / "Library" / "Application Support" / "Microsoft Edge" / "NativeMessagingHosts",
-                home / "Library" / "Application Support" / "Mozilla" / "NativeMessagingHosts",
+                app_sup / "Google" / "Chrome" / "NativeMessagingHosts",
+                app_sup / "Google" / "Chrome Beta" / "NativeMessagingHosts",
+                app_sup / "Google" / "Chrome Canary" / "NativeMessagingHosts",
+                app_sup / "Chromium" / "NativeMessagingHosts",
+                app_sup / "Microsoft Edge" / "NativeMessagingHosts",
+                app_sup / "Microsoft Edge Beta" / "NativeMessagingHosts",
+                app_sup / "Microsoft Edge Canary" / "NativeMessagingHosts",
+                app_sup / "BraveSoftware" / "Brave-Browser" / "NativeMessagingHosts",
+                app_sup / "Arc" / "User Data" / "NativeMessagingHosts",
+                app_sup / "Vivaldi" / "NativeMessagingHosts",
+                app_sup / "com.operasoftware.Opera" / "NativeMessagingHosts",
+                app_sup / "Mozilla" / "NativeMessagingHosts",
             ]
+            if not explicit_home:
+                dirs.extend(
+                    [
+                        Path("/Library/Google/Chrome/NativeMessagingHosts"),
+                        Path("/Library/Application Support/Google/Chrome/NativeMessagingHosts"),
+                        Path("/Library/Application Support/Microsoft Edge/NativeMessagingHosts"),
+                        Path("/Library/Application Support/Mozilla/NativeMessagingHosts"),
+                    ]
+                )
         else:
-            xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
+            xdg = home / ".config" if explicit_home else Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
             dirs = [
                 xdg / "google-chrome" / "NativeMessagingHosts",
+                xdg / "google-chrome-beta" / "NativeMessagingHosts",
                 xdg / "chromium" / "NativeMessagingHosts",
+                xdg / "microsoft-edge" / "NativeMessagingHosts",
+                xdg / "BraveSoftware" / "Brave-Browser" / "NativeMessagingHosts",
+                xdg / "vivaldi" / "NativeMessagingHosts",
+                xdg / "opera" / "NativeMessagingHosts",
                 home / ".mozilla" / "native-messaging-hosts",
             ]
+        seen_mf: set[str] = set()
         for d in dirs:
             if not d.is_dir():
                 continue
-            for mf in sorted(d.glob("*.json")):
+            try:
+                candidates = sorted(d.glob("*.json"))
+            except OSError:
+                continue
+            for mf in candidates:
+                mkey = str(mf)
+                if mkey in seen_mf:
+                    continue
                 if re.search(r"claude|anthropic", mf.name, re.I):
+                    seen_mf.add(mkey)
                     findings.append(
                         {
                             "platform": plat,
                             "source": "manifest_file",
                             "name": mf.stem,
-                            "manifest_path": str(mf),
+                            "manifest_path": mkey,
                         }
                     )
 
@@ -653,7 +691,10 @@ def audit_os_credential_store(platform_name: Optional[str] = None) -> Dict[str, 
                 mac_unverified = True
                 mac_reason = f"security_dump_keychain_exit_{proc.returncode}"
             for line in proc.stdout.splitlines():
-                if not any(tag in line for tag in ('"svce"<blob>=', '"srvr"<blob>=', "0x00000007 <blob>=")):
+                if not any(
+                    tag in line
+                    for tag in ('"svce"<blob>=', '"srvr"<blob>=', '"acct"<blob>=', '"desc"<blob>=', "0x00000007 <blob>=")
+                ):
                     continue
                 rhs = line.split("=", 1)[-1].strip()
                 label = ""
@@ -809,12 +850,14 @@ def purge_os_credential_store(
             if not clean_lbl:
                 continue
             deleted_any = False
-            # Loop to delete duplicate generic & internet keychain entries by service (-s) OR label (-l)
+            # Loop to delete duplicate generic & internet keychain entries by service (-s), label (-l), or account (-a)
             for cmd in (
                 ["security", "delete-generic-password", "-s", clean_lbl],
                 ["security", "delete-generic-password", "-l", clean_lbl],
+                ["security", "delete-generic-password", "-a", clean_lbl],
                 ["security", "delete-internet-password", "-s", clean_lbl],
                 ["security", "delete-internet-password", "-l", clean_lbl],
+                ["security", "delete-internet-password", "-a", clean_lbl],
             ):
                 for _ in range(10):
                     r = subprocess.run(cmd, capture_output=True, timeout=10)

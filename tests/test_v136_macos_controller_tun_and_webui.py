@@ -18,7 +18,7 @@ from claude_env_shield import __version__, clash_client, discovery, env_check, w
 
 
 def test_v136_version_and_clash_party_discovery(tmp_path: Path) -> None:
-    assert __version__ == "1.3.6"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 3, 6)
     for plat in ("win32", "darwin", "linux"):
         cands = discovery.candidate_proxy_client_dirs(home=tmp_path, platform_name=plat)
         assert any("clash-party" in str(p).lower() for _, p, _ in cands)

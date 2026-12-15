@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import yaml
@@ -370,6 +371,8 @@ def build_hardening_js_block(
         "    }\n"
         "    const dohGroup = (UPSTREAM_GROUP && (groupNames.size === 0 || groupNames.has(UPSTREAM_GROUP))) ? UPSTREAM_GROUP : ((RES_GROUP && (groupNames.size === 0 || groupNames.has(RES_GROUP))) ? RES_GROUP : null);\n"
         "    const bareDoh = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
+        "    const bootstrapDoh = ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
+        "    const bootstrapIpDoh = ['https://223.5.5.5/dns-query', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
         "    const doh = dohGroup ? bareDoh.map((u) => `${u}#${dohGroup}`) : bareDoh;\n"
         "    const hasProviders = Boolean(out['proxy-providers'] && typeof out['proxy-providers'] === 'object' && Object.keys(out['proxy-providers']).length > 0);\n"
         "    const hasDomainFirstHop = hasProviders || (Array.isArray(out.proxies) && out.proxies.some((p) => p && !p['dialer-proxy'] && p.server && !__cesIsLiteralIp(p.server)));\n"
@@ -393,14 +396,14 @@ def build_hardening_js_block(
         "      'use-hosts': hasPinnedHosts,\n"
         "      ...(prevFakeFilter !== undefined ? { 'fake-ip-filter': prevFakeFilter } : {}),\n"
         "      nameserver: doh,\n"
-        "      'proxy-server-nameserver': hasDomainFirstHop ? bareDoh : doh,\n"
+        "      'proxy-server-nameserver': hasDomainFirstHop ? bootstrapDoh : doh,\n"
         "      'proxy-server-nameserver-policy': {},\n"
         "      'direct-nameserver': [],\n"
         "      'direct-nameserver-follow-policy': false,\n"
         "      'respect-rules': false,\n"
         "      'nameserver-policy': {},\n"
         "      fallback: [],\n"
-        "      'default-nameserver': bareDoh,\n"
+        "      'default-nameserver': bootstrapIpDoh,\n"
         "      ipv6: false,\n"
         "    };\n"
         "    const cleanTun = { ...(out.tun || {}) };\n"
@@ -486,6 +489,7 @@ def hot_harden_clash_verge(
     resolve_domain_hops: bool = False,
     hosts_from_plan: Optional[Path] = None,
     auto_cn_direct: bool = True,
+    skip_connectivity_check: bool = False,
     apply: bool = False,
     hot_reload: bool = True,
     client: Optional[ClashClient] = None,
@@ -602,6 +606,21 @@ def hot_harden_clash_verge(
 
     tx = BackupTransaction(backup_root, label="ces-clash-harden")
     modified: List[str] = []
+    pre_proxy_port: Optional[int] = None
+    pre_proxy_ok = False
+    if hot_reload and client is None and not skip_connectivity_check:
+        try:
+            rt_pre = load_yaml_file(Path(discovered["runtime_yaml"]))
+            mp = rt_pre.get("mixed-port") or rt_pre.get("port")
+            if isinstance(mp, int) and mp > 0:
+                pre_proxy_port = mp
+                from .probes import probe_http_proxy_egress
+
+                _, pre_res = probe_http_proxy_egress(f"http://127.0.0.1:{mp}", timeout=4.0)
+                pre_proxy_ok = bool(pre_res.get("ok"))
+        except Exception:
+            pre_proxy_ok = False
+
     js_block = build_hardening_js_block(
         residential_group=residential_group,
         upstream_group=upstream_group,
@@ -700,6 +719,7 @@ def hot_harden_clash_verge(
         # 3. Hot-reload Mihomo without restarting core (when a controller transport is configured & reachable)
         reloaded = False
         manual_reload_required = False
+        live_ctl: Optional[ClashClient] = client
         if hot_reload:
             rt_path = Path(discovered["runtime_yaml"])
             if client is not None:
@@ -713,9 +733,9 @@ def hot_harden_clash_verge(
                     or rt_after.get("external-controller-unix")
                 )
                 if has_ctl:
-                    ctl = ClashClient.from_runtime_yaml(rt_path)
+                    live_ctl = ClashClient.from_runtime_yaml(rt_path)
                     try:
-                        ctl.reload_config(rt_path)
+                        live_ctl.reload_config(rt_path)
                         reloaded = True
                     except OSError as exc:
                         manual_reload_required = True
@@ -731,17 +751,39 @@ def hot_harden_clash_verge(
                         "reload or restart your proxy client to activate them."
                     )
 
+        # 4. Post-reload live connectivity self-check: if proxy worked BEFORE harden and broke AFTER reload,
+        #    immediately raise so the except block restores the backup and reloads the working config!
+        connectivity_verified: Optional[bool] = None
+        if reloaded and client is None and pre_proxy_ok and pre_proxy_port and not skip_connectivity_check:
+            from .probes import probe_http_proxy_egress
+
+            time.sleep(1.5)
+            _, post_res = probe_http_proxy_egress(f"http://127.0.0.1:{pre_proxy_port}", timeout=5.0)
+            connectivity_verified = bool(post_res.get("ok"))
+            if not connectivity_verified:
+                raise RuntimeError(
+                    "Post-harden proxy connectivity self-check failed (proxy worked before clash-harden but "
+                    "became unreachable after hot-reload); automatically rolled back to previous working Clash config."
+                )
+
         summary.update(
             {
                 "backup_dir": str(tx.run_dir),
                 "modified_files": modified,
                 "hot_reloaded": reloaded,
                 "manual_reload_required": manual_reload_required,
+                "connectivity_verified": connectivity_verified,
             }
         )
         return summary
     except Exception:
-        # Automatic rollback on any patch/validation/hot-reload failure
+        # Automatic rollback on any patch/validation/hot-reload/connectivity failure
         if tx.manifest_path.is_file():
             restore_from_manifest(tx.manifest_path)
+            if hot_reload and discovered.get("runtime_yaml"):
+                try:
+                    rollback_ctl = client or ClashClient.from_runtime_yaml(Path(discovered["runtime_yaml"]))
+                    rollback_ctl.reload_config(Path(discovered["runtime_yaml"]))
+                except Exception:
+                    pass
         raise

@@ -21,7 +21,7 @@ from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-ALLOWED_PUBLIC_IPV4S = frozenset({"1.1.1.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"})
+ALLOWED_PUBLIC_IPV4S = frozenset({"1.1.1.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "223.5.5.5", "119.29.29.29"})
 ALLOWED_DOC_NETWORKS = (
     ipaddress.IPv4Network("100.64.0.0/10"),    # RFC 6598 Shared CGNAT address space
     ipaddress.IPv4Network("192.0.2.0/24"),     # RFC 5737 TEST-NET-1

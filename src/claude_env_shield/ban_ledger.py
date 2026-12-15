@@ -395,6 +395,7 @@ def run_preflight_gate(
     from .env_check import run_doctor
     from .privacy import audit_os_credential_store
     from .uninstaller import (
+        audit_os_trash_claude_residues,
         audit_persistent_env_overrides,
         audit_wsl_claude_residues,
         discover_ide_claude_extensions,
@@ -500,6 +501,7 @@ def run_preflight_gate(
             lingering_banned_identity_slots.append(slot_info["slot"])
 
     backups_info = list_backup_runs(h_eff / ".ces-backups")
+    os_trash_info = audit_os_trash_claude_residues(home=h_eff, platform_name=platform_name)
     git_email_collision = False
     banned_emails = set(ledger_data.get("banned_email_hashes") or [])
     if home is None and banned_emails:
@@ -566,9 +568,10 @@ def run_preflight_gate(
                 )
         else:
             blockers.append(f"browser_site_storage_remaining ({site_aud['hit_count']} item(s))")
-    if site_aud.get("tcc_denied_paths"):
+    tcc_all = sorted(set((site_aud.get("tcc_denied_paths") or []) + (sql_aud.get("tcc_denied_paths") or [])))
+    if tcc_all:
         warnings.append(
-            f"safari_tcc_permission_denied ({len(site_aud['tcc_denied_paths'])} path(s); grant Terminal Full Disk Access or clear Safari manually)"
+            f"safari_tcc_permission_denied ({len(tcc_all)} path(s); grant Terminal Full Disk Access or clear Safari manually)"
         )
     if ide_exts:
         blockers.append(f"ide_claude_extensions_remaining ({len(ide_exts)} item(s))")
@@ -607,6 +610,19 @@ def run_preflight_gate(
             warnings.append(msg)
         else:
             blockers.append(msg)
+    if os_trash_info.get("count", 0) > 0:
+        tmsg = (
+            f"claude_uninstall_backups_still_in_os_trash ({os_trash_info['count']} item(s) in "
+            f"{os_trash_info.get('trash_dir')}; empty OS Trash once rollback is no longer needed)"
+        )
+        if allow_plaintext_backups:
+            warnings.append(tmsg)
+        else:
+            blockers.append(tmsg)
+    elif os_trash_info.get("trash_unverified"):
+        warnings.append(
+            "os_trash_unverified_tcc (grant Terminal Full Disk Access or verify Finder Trash is empty manually)"
+        )
     if git_email_collision:
         warnings.append("banned_email_reused_in_git_config (update `git config --global user.email` before using Claude Code)")
     if not ledger_check["ok"]:

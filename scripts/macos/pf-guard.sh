@@ -54,6 +54,7 @@ ALLOW_WILDCARD_UTUN=0
 ALLOW_SSH_DROP=0
 ALLOW_PRIVATE_LAN=1
 ALLOW_CORE_DIRECT=1
+SKIP_SELF_TEST=0
 CORE_UID="auto"
 GUARD_PLAN_DIR=""
 FIRST_HOPS=()
@@ -192,10 +193,28 @@ while [[ $# -gt 0 ]]; do
     --core-uid)             CORE_UID="$2"; shift 2 ;;
     --allow-core-direct)    ALLOW_CORE_DIRECT=1; shift ;;
     --strict-first-hop-only) ALLOW_CORE_DIRECT=0; shift ;;
+    --skip-self-test)       SKIP_SELF_TEST=1; shift ;;
     --watchdog)             WATCHDOG_SECONDS="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+run_desktop_curl_probe() {
+  local target_url="$1"
+  local d_uid="$2"
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ -n "${d_uid}" && "${d_uid}" != "0" ]]; then
+    local d_user=""
+    d_user="$(id -un "${d_uid}" 2>/dev/null || true)"
+    if [[ -n "${d_user}" ]]; then
+      sudo -u "${d_user}" curl -sf --max-time 6 -o /dev/null "${target_url}" >/dev/null 2>&1
+      return $?
+    fi
+  fi
+  curl -sf --max-time 6 -o /dev/null "${target_url}" >/dev/null 2>&1
+}
 
 case "${MODE}" in
   status)
@@ -330,6 +349,18 @@ EOF
       exit 2
     fi
 
+    PRE_CN_OK=0
+    PRE_GLOBAL_OK=0
+    if [[ "${SKIP_SELF_TEST}" -ne 1 ]]; then
+      DESKTOP_PROBE_UID="$(detect_desktop_uid)"
+      if run_desktop_curl_probe "https://www.baidu.com" "${DESKTOP_PROBE_UID}"; then
+        PRE_CN_OK=1
+      fi
+      if run_desktop_curl_probe "https://api.ipify.org" "${DESKTOP_PROBE_UID}"; then
+        PRE_GLOBAL_OK=1
+      fi
+    fi
+
     rm -f "${COMMIT_FLAG}"
     APPLY_NONCE="$(date -u +%s)-$$-${RANDOM}"
     echo "${APPLY_NONCE}" > "${NONCE_FILE}"
@@ -421,6 +452,32 @@ EOF
     pfctl -F states 2>/dev/null || true
     dscacheutil -flushcache 2>/dev/null || true
     killall -HUP mDNSResponder 2>/dev/null || true
+
+    # Immediate post-apply desktop-user connectivity self-test with instant auto-rollback (never leaves Mac offline!)
+    if [[ "${SKIP_SELF_TEST}" -ne 1 && ( "${PRE_CN_OK}" -eq 1 || "${PRE_GLOBAL_OK}" -eq 1 ) ]]; then
+      sleep 1
+      SELF_TEST_FAILED=0
+      SELF_TEST_REASON=""
+      if [[ "${PRE_CN_OK}" -eq 1 ]]; then
+        if ! run_desktop_curl_probe "https://www.baidu.com" "${DESKTOP_PROBE_UID}"; then
+          SELF_TEST_FAILED=1
+          SELF_TEST_REASON="domestic DIRECT check (baidu.com) failed for desktop user after enabling PF"
+        fi
+      fi
+      if [[ "${SELF_TEST_FAILED}" -eq 0 && "${PRE_GLOBAL_OK}" -eq 1 ]]; then
+        if ! run_desktop_curl_probe "https://api.ipify.org" "${DESKTOP_PROBE_UID}"; then
+          SELF_TEST_FAILED=1
+          SELF_TEST_REASON="global proxy egress check (api.ipify.org) failed for desktop user after enabling PF"
+        fi
+      fi
+      if [[ "${SELF_TEST_FAILED}" -eq 1 ]]; then
+        echo "ERROR: Instant connectivity self-test failed (${SELF_TEST_REASON})." >&2
+        echo "Rolling back macOS PF firewall immediately so your network stays online!" >&2
+        restore_pf_state
+        echo "Hint: Verify Clash Verge Rev Service Mode + TUN (198.18 -> ${TUN_IF}) are active and proxy core runs as root (uid 0)." >&2
+        exit 3
+      fi
+    fi
 
     # Launch nonce-isolated dead-man's-switch rollback watchdog
     (

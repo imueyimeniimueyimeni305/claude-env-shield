@@ -35,6 +35,22 @@ DEFAULT_DOH_SERVERS = (
     "https://8.8.8.8/dns-query",
 )
 
+# Encrypted DoH servers used ONLY for bootstrapping proxy-server hostnames (NEVER user/Claude domains).
+# Includes China-reachable AliDNS / DNSPod DoH alongside Cloudflare/Google so domain-based proxy nodes
+# never hit a GFW DNS deadlock in Mainland China while user `nameserver` stays 100% overseas DoH via proxy!
+DEFAULT_BOOTSTRAP_DOH_SERVERS = (
+    "https://223.5.5.5/dns-query",
+    "https://doh.pub/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+)
+# Literal-IP encrypted DoH for Mihomo `default-nameserver` (cannot contain domain names like doh.pub)
+DEFAULT_BOOTSTRAP_IP_DOH_SERVERS = (
+    "https://223.5.5.5/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/dns-query",
+)
+
 # High-priority anti-split-brain domains pinned strictly to Residential-Exit ABOVE any App-Direct rules
 RESIDENTIAL_PINNED_DOMAINS: Sequence[str] = (
     "anthropic.com",
@@ -579,14 +595,14 @@ def harden_clash_config(
                 if str(f).strip().lower() not in ("*", "+", "+.*", "+.*.*", "**", "geosite:cn", "stun.*")
             ]
         dns["nameserver"] = pinned
-        dns["proxy-server-nameserver"] = list(doh_servers) if has_domain_hop else list(pinned)
+        dns["proxy-server-nameserver"] = list(DEFAULT_BOOTSTRAP_DOH_SERVERS) if has_domain_hop else list(pinned)
         dns["proxy-server-nameserver-policy"] = {}
         dns["direct-nameserver"] = []
         dns["direct-nameserver-follow-policy"] = False
         dns["respect-rules"] = False
         dns["nameserver-policy"] = {}
         dns["fallback"] = []
-        dns["default-nameserver"] = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+        dns["default-nameserver"] = list(DEFAULT_BOOTSTRAP_IP_DOH_SERVERS)
         dns["ipv6"] = False
         dns.pop("fake-ip-range6", None)
     out["ipv6"] = False
@@ -643,14 +659,14 @@ def harden_clash_dns_config_yaml(
             if str(f).strip().lower() not in ("*", "+", "+.*", "+.*.*", "**", "geosite:cn", "stun.*")
         ]
     out["nameserver"] = list(doh_servers)
-    out["proxy-server-nameserver"] = list(doh_servers)
+    out["proxy-server-nameserver"] = list(DEFAULT_BOOTSTRAP_DOH_SERVERS)
     out["proxy-server-nameserver-policy"] = {}
     out["direct-nameserver"] = []
     out["direct-nameserver-follow-policy"] = False
     out["respect-rules"] = False
     out["nameserver-policy"] = {}
     out["fallback"] = []
-    out["default-nameserver"] = list(doh_servers)
+    out["default-nameserver"] = list(DEFAULT_BOOTSTRAP_IP_DOH_SERVERS)
     out["ipv6"] = False
     out.pop("fake-ip-range6", None)
     return out

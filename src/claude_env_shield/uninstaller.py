@@ -254,6 +254,132 @@ def detect_running_ide_processes() -> List[str]:
     return sorted(set(found))
 
 
+def discover_node_anthropic_residues(
+    *, home: Optional[Path] = None, platform_name: Optional[str] = None
+) -> List[Path]:
+    """Discover leftover global Node.js / Bun / nvm / Homebrew `@anthropic-ai` directories (even when empty)."""
+    explicit_home = home is not None
+    h = home or Path.home()
+    plat = platform_name or sys.platform
+    candidates: List[Path] = [
+        h / ".npm-global" / "lib" / "node_modules" / "@anthropic-ai",
+        h / ".bun" / "install" / "global" / "node_modules" / "@anthropic-ai",
+        h / ".volta" / "tools" / "image" / "packages" / "@anthropic-ai",
+    ]
+    if plat == "win32":
+        appdata = (
+            h / "AppData" / "Roaming"
+            if explicit_home
+            else Path(os.environ.get("APPDATA", str(h / "AppData" / "Roaming")))
+        )
+        local = (
+            h / "AppData" / "Local"
+            if explicit_home
+            else Path(os.environ.get("LOCALAPPDATA", str(h / "AppData" / "Local")))
+        )
+        candidates.append(appdata / "npm" / "node_modules" / "@anthropic-ai")
+        pnpm_g = local / "pnpm" / "global"
+        if pnpm_g.is_dir():
+            for sub in sorted(pnpm_g.iterdir()):
+                candidates.append(sub / "node_modules" / "@anthropic-ai")
+    else:
+        if not explicit_home:
+            candidates.extend(
+                [
+                    Path("/opt/homebrew/lib/node_modules/@anthropic-ai"),
+                    Path("/usr/local/lib/node_modules/@anthropic-ai"),
+                ]
+            )
+        for nvm_base in (h / ".nvm" / "versions" / "node",):
+            if nvm_base.is_dir():
+                for ver_dir in sorted(nvm_base.iterdir()):
+                    candidates.append(ver_dir / "lib" / "node_modules" / "@anthropic-ai")
+        for fnm_base in (h / ".fnm" / "node-versions", h / ".local" / "share" / "fnm" / "node-versions"):
+            if fnm_base.is_dir():
+                for ver_dir in sorted(fnm_base.iterdir()):
+                    candidates.append(ver_dir / "installation" / "lib" / "node_modules" / "@anthropic-ai")
+
+    found: List[Path] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key not in seen and cand.exists():
+            seen.add(key)
+            found.append(cand)
+    return found
+
+
+def audit_os_trash_claude_residues(
+    *, home: Optional[Path] = None, platform_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """Read-only scan of OS Trash (macOS ~/.Trash, Linux ~/.local/share/Trash/files) for lingering Claude/CES backups.
+
+    Never empties or deletes OS Trash automatically; surfaces recoverable residues clearly so users know
+    to empty Trash after confirming no rollback is needed.
+    """
+    h = home or Path.home()
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        trash_dir = h / ".Trash"
+    elif plat.startswith("linux"):
+        trash_dir = h / ".local" / "share" / "Trash" / "files"
+    else:
+        return {"supported": False, "platform": plat, "count": 0, "items": [], "trash_unverified": False}
+
+    if not trash_dir.exists():
+        return {"supported": True, "platform": plat, "trash_dir": str(trash_dir), "count": 0, "items": [], "trash_unverified": False}
+
+    items: List[str] = []
+    try:
+        for child in sorted(trash_dir.iterdir()):
+            if re.search(r"claude|anthropic|ces-uninstall|ces-clean|ces-browser|ces-reset|ces-backups", child.name, re.I):
+                items.append(child.name)
+    except PermissionError:
+        return {
+            "supported": True,
+            "platform": plat,
+            "trash_dir": str(trash_dir),
+            "count": 0,
+            "items": [],
+            "trash_unverified": True,
+            "reason": "os_trash_permission_denied_tcc",
+        }
+    except OSError:
+        return {
+            "supported": True,
+            "platform": plat,
+            "trash_dir": str(trash_dir),
+            "count": 0,
+            "items": [],
+            "trash_unverified": True,
+            "reason": "os_trash_unreadable",
+        }
+    return {
+        "supported": True,
+        "platform": plat,
+        "trash_dir": str(trash_dir),
+        "count": len(items),
+        "items": items[:50],
+        "trash_unverified": False,
+        "hint": "Empty OS Trash (Finder -> Empty Trash) once you no longer need to roll back uninstall backups." if items else None,
+    }
+
+
+def discover_download_claude_installers(*, home: Optional[Path] = None) -> List[str]:
+    """Read-only top-level scan of ~/Downloads for leftover Claude installer files/archives (manual review only)."""
+    dl_dir = (home or Path.home()) / "Downloads"
+    if not dl_dir.is_dir():
+        return []
+    hits: List[str] = []
+    try:
+        for child in sorted(dl_dir.iterdir()):
+            if re.search(r"(?:^|[^a-z])(claude|anthropic)", child.name, re.I):
+                hits.append(str(child))
+    except OSError:
+        pass
+    return hits[:50]
+
+
 def discover_cli_and_desktop_paths(
     *, home: Optional[Path] = None, platform_name: Optional[str] = None
 ) -> Dict[str, List[Path]]:
@@ -394,6 +520,8 @@ def discover_cli_and_desktop_paths(
                 *snap_dirs,
             ]
         )
+
+    cli_caches.extend(discover_node_anthropic_residues(home=home if explicit_home else None, platform_name=plat))
 
     return {
         "cli_binaries": [p for p in cli_binaries if p.exists()],
@@ -1380,6 +1508,8 @@ def audit_uninstall(
     eff_check_wsl = check_processes if check_wsl is None else check_wsl
     wsl_hits = audit_wsl_claude_residues(platform_name=plat) if eff_check_wsl else []
     pkg_installs = detect_package_manager_installs() if check_package_managers else []
+    os_trash = audit_os_trash_claude_residues(home=home, platform_name=plat)
+    dl_installers = discover_download_claude_installers(home=home)
 
     iso_root = default_browser_profiles_dir(home)
     ces_browser_slots = [sub.name for sub in sorted(iso_root.iterdir()) if sub.is_dir()] if iso_root.is_dir() else []
@@ -1449,6 +1579,8 @@ def audit_uninstall(
         "persistent_env_overrides": persistent_envs,
         "proxy_log_files": proxy_log_files,
         "wsl_residues": wsl_hits,
+        "os_trash_residues": os_trash,
+        "download_installers_manual_review": dl_installers,
         "estimated_reclaimable_mb": round(total_bytes / (1024 * 1024), 2),
         "manual_post_steps": [
             "CRITICAL (Post-Ban): Rotate to a BRAND-NEW static residential ISP exit IP before logging in or registering a new account (never reuse a previously banned egress IP!).",
@@ -1667,8 +1799,20 @@ def apply_uninstall(
             for item in audit["native_messaging_hosts"]:
                 mp = Path(str(item.get("manifest_path") or ""))
                 if mp.is_file():
-                    entry = tx.quarantine_move(mp, scope="native-messaging", use_os_trash=use_os_trash)
-                    actions.append({"category": "native-messaging", "path": str(mp), "operation": entry["operation"]})
+                    try:
+                        entry = tx.quarantine_move(mp, scope="native-messaging", use_os_trash=use_os_trash)
+                        actions.append({"category": "native-messaging", "path": str(mp), "operation": entry["operation"]})
+                    except PermissionError as exc:
+                        actions.append(
+                            {
+                                "category": "native-messaging",
+                                "path": str(mp),
+                                "requires_root": True,
+                                "error": str(exc),
+                            }
+                        )
+                    except OSError as exc:
+                        actions.append({"category": "native-messaging", "path": str(mp), "error": str(exc)})
 
     if plat == "win32" and not explicit_home and sys.platform == "win32":
         import winreg

@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.3.6."""
+"""Command-line interface for claude-env-shield v1.3.7."""
 
 from __future__ import annotations
 
@@ -455,6 +455,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--resolve-domain-hops", action="store_true", help="Resolve domain-based first-hop proxies into pinned hosts: mappings.")
     p_ch.add_argument("--hosts-from-plan", default=None, help="Reuse pre-resolved first-hops.private.json (or guard-plan dir) to avoid split DNS drift.")
     p_ch.add_argument("--no-reload", action="store_true", help="Skip Mihomo API hot-reload after writing.")
+    p_ch.add_argument(
+        "--skip-connectivity-check",
+        action="store_true",
+        help="Skip post-reload live proxy connectivity self-check & automatic rollback.",
+    )
     p_ch.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
     p_ch.add_argument("--apply", action="store_true", help="Execute backup + patch + hot-reload.")
 
@@ -1072,6 +1077,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 resolve_domain_hops=args.resolve_domain_hops,
                 hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
                 auto_cn_direct=not args.no_cn_direct,
+                skip_connectivity_check=args.skip_connectivity_check,
                 apply=args.apply,
                 hot_reload=not args.no_reload,
             )
