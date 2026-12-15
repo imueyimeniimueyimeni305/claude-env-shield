@@ -120,7 +120,7 @@ def _eval_js_main(js_path: Path, input_cfg: dict) -> dict:
 
 
 def test_v133_version_and_cli_no_cn_direct_flag() -> None:
-    assert __version__ == "1.3.3"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 3, 3)
     parser = cli.build_parser()
     ns_default = parser.parse_args(["clash-harden"])
     assert ns_default.no_cn_direct is False

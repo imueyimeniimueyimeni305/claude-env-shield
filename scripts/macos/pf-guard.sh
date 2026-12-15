@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
-# claude-env-shield — macOS PF Fail-Closed Egress Guard v1.1.0 (IPv4 + IPv6 + Continuous utun Watcher + Guard-Plan + SSH Safety + LaunchDaemon)
+# claude-env-shield — macOS PF Fail-Closed Egress Guard v1.3.4 (Unified Core-Direct + IPv4/IPv6 Kill-Switch + Continuous utun Watcher + SSH Safety + LaunchDaemon)
 #
 # Key guarantees:
+#   - Unified Core-Direct Standard (enabled by default, matching Windows v1.3.x):
+#       * Allows ONLY the privileged Clash/Mihomo core system user (default: root / uid 0,
+#         verified != desktop login user UID) to make outbound IPv4 TCP/UDP connections on
+#         physical NICs so Clash DIRECT rules (domestic websites/apps, remote control) AND
+#         dynamic subscription first-hops work natively at full speed!
+#       * Keeps ALL desktop apps (Chrome, Safari, Claude Desktop/CLI, Node, Bun, IDEs running
+#         as non-root desktop user) 100% fail-closed: if Clash/TUN stops, their physical-NIC
+#         IPv4/IPv6 traffic is immediately dropped by `block out log quick inet all`!
+#       * Public IPv6 and physical-NIC RFC1918 LAN DNS (53/853) remain blocked ABOVE the core
+#         user rule so even root cannot leak IPv6 or local router DNS.
+#       * Pass `--strict-first-hop-only` with `--from-guard-plan` or `--first-hop` to opt into
+#         legacy first-hop-only mode (disables Clash DIRECT outbound on physical NICs).
 #   - Preserves PF's strict section order (macros -> options -> scrub -> nat/no nat -> dummynet -> filter)
 #     so `pfctl -n -f` succeeds cleanly on stock or customized /etc/pf.conf.
 #   - Pins Clash's exact `utunX` interface (prioritizing the 198.18 fake-ip route, falling back
@@ -15,8 +27,9 @@
 #   - Enforces full IPv4 + IPv6 fail-closed (`block out log quick inet all` + `block out log quick inet6 all`).
 #
 # Usage:
-#   sudo ./pf-guard.sh apply --from-guard-plan ./runs/plan [--management-ip 198.51.100.5] [--tun-if auto]
-#   sudo ./pf-guard.sh apply --first-hop 203.0.113.10:1080/tcp [--management-ip 198.51.100.5] [--tun-if utun4] [--watchdog 180]
+#   sudo ./pf-guard.sh apply [--tun-if auto] [--core-uid auto|0] [--management-ip 198.51.100.5] [--watchdog 180]
+#   sudo ./pf-guard.sh apply --strict-first-hop-only --from-guard-plan ./runs/plan [--management-ip 198.51.100.5]
+#   sudo ./pf-guard.sh apply --strict-first-hop-only --first-hop 203.0.113.10:1080/tcp [--tun-if utun4]
 #   sudo ./pf-guard.sh refresh-tun
 #   sudo ./pf-guard.sh status
 #   sudo ./pf-guard.sh commit
@@ -40,6 +53,8 @@ TUN_IF="auto"
 ALLOW_WILDCARD_UTUN=0
 ALLOW_SSH_DROP=0
 ALLOW_PRIVATE_LAN=1
+ALLOW_CORE_DIRECT=1
+CORE_UID="auto"
 GUARD_PLAN_DIR=""
 FIRST_HOPS=()
 MGMT_IPS=()
@@ -61,6 +76,36 @@ detect_clash_utun() {
     if [[ -z "${detected}" ]]; then
       detected="$(netstat -rn -f inet 2>/dev/null | awk '$1 ~ /^(0\/1|default)/ { for(i=2;i<=NF;i++) if($i ~ /^utun[0-9]+$/){print $i; exit} }')"
     fi
+  fi
+  echo "${detected}"
+}
+
+detect_desktop_uid() {
+  if [[ -n "${SUDO_UID:-}" && "${SUDO_UID}" != "0" ]]; then
+    echo "${SUDO_UID}"
+    return 0
+  fi
+  if command -v stat >/dev/null 2>&1 && [[ -e /dev/console ]]; then
+    local cuid=""
+    cuid="$(stat -f '%u' /dev/console 2>/dev/null || true)"
+    if [[ -n "${cuid}" && "${cuid}" != "0" ]]; then
+      echo "${cuid}"
+      return 0
+    fi
+  fi
+  echo ""
+}
+
+detect_proxy_core_uid() {
+  local detected=""
+  if command -v ps >/dev/null 2>&1; then
+    detected="$(ps -axo uid=,comm= 2>/dev/null | awk '
+      {
+        u=$1; $1=""; c=tolower($0);
+        if (c ~ /(verge-mihomo|mihomo|clash-meta|flclashcore|clash-nyanpasu|\/clash$|^ *clash$)/) {
+          print u; exit
+        }
+      }')"
   fi
   echo "${detected}"
 }
@@ -144,6 +189,9 @@ while [[ $# -gt 0 ]]; do
     --allow-ssh-drop)       ALLOW_SSH_DROP=1; shift ;;
     --no-private-lan)       ALLOW_PRIVATE_LAN=0; shift ;;
     --allow-private-lan)    ALLOW_PRIVATE_LAN=1; shift ;;
+    --core-uid)             CORE_UID="$2"; shift 2 ;;
+    --allow-core-direct)    ALLOW_CORE_DIRECT=1; shift ;;
+    --strict-first-hop-only) ALLOW_CORE_DIRECT=0; shift ;;
     --watchdog)             WATCHDOG_SECONDS="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -189,6 +237,7 @@ case "${MODE}" in
     fi
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "${COMMIT_FLAG}"
     cp "${COMBINED_CONF}" "${PERSIST_CONF}"
+    chmod 644 "${PERSIST_CONF}" "${ANCHOR_FILE}" 2>/dev/null || true
     cat > "${BOOT_HELPER}" <<EOF
 #!/bin/sh
 # Ensure PF is enabled + anchor is loaded at boot and continuously track dynamic utunX changes across login / sleep / wake!
@@ -239,8 +288,33 @@ EOF
     if [[ -n "${GUARD_PLAN_DIR}" ]]; then
       load_guard_plan_hops "${GUARD_PLAN_DIR}"
     fi
-    if [[ "${#FIRST_HOPS[@]}" -eq 0 ]]; then
-      echo "ERROR: Provide --from-guard-plan <RunDir> or at least one --first-hop <IPv4:PORT[/tcp|udp]>" >&2
+    RESOLVED_CORE_UID=""
+    CORE_PF_USER=""
+    if [[ "${ALLOW_CORE_DIRECT}" -eq 1 ]]; then
+      RESOLVED_CORE_UID="${CORE_UID}"
+      if [[ "${RESOLVED_CORE_UID}" == "auto" ]]; then
+        RESOLVED_CORE_UID="$(detect_proxy_core_uid)"
+        if [[ -z "${RESOLVED_CORE_UID}" ]]; then
+          RESOLVED_CORE_UID="0"
+        fi
+      fi
+      if [[ ! "${RESOLVED_CORE_UID}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: Invalid --core-uid '${RESOLVED_CORE_UID}'. Expected 'auto' or a numeric system UID (e.g. 0)." >&2
+        exit 2
+      fi
+      DESKTOP_UID="$(detect_desktop_uid)"
+      if [[ -n "${DESKTOP_UID}" && "${RESOLVED_CORE_UID}" == "${DESKTOP_UID}" && "${RESOLVED_CORE_UID}" != "0" ]]; then
+        echo "ERROR: Proxy core is running as your desktop user UID (${RESOLVED_CORE_UID}); allowing that UID would let browsers/Claude bypass TUN!" >&2
+        echo "Enable Clash TUN Service Mode (so verge-mihomo runs as root/uid 0), or pass --strict-first-hop-only --from-guard-plan <RunDir>." >&2
+        exit 2
+      fi
+      if [[ "${RESOLVED_CORE_UID}" == "0" ]]; then
+        CORE_PF_USER="root"
+      else
+        CORE_PF_USER="${RESOLVED_CORE_UID}"
+      fi
+    elif [[ "${#FIRST_HOPS[@]}" -eq 0 ]]; then
+      echo "ERROR: In --strict-first-hop-only mode, provide --from-guard-plan <RunDir> or at least one --first-hop <IPv4:PORT[/tcp|udp]>" >&2
       exit 2
     fi
     check_ssh_lockout
@@ -305,6 +379,13 @@ EOF
           echo "pass out quick inet proto ${proto} from any to ${ip} port ${port} keep state"
         fi
       done
+      if [[ "${ALLOW_CORE_DIRECT}" -eq 1 && -n "${CORE_PF_USER}" ]]; then
+        # Unified Core-Direct: allow ONLY the privileged Clash/Mihomo core user (verified != desktop user)
+        # on IPv4 TCP/UDP so Clash DIRECT rules (CN sites/apps) & dynamic proxy hops work natively while
+        # all non-root desktop apps (browsers, Claude, Node, IDEs) stay 100% fail-closed if TUN drops!
+        echo "pass out quick inet proto tcp from any to any user ${CORE_PF_USER} flags any keep state"
+        echo "pass out quick inet proto udp from any to any user ${CORE_PF_USER} keep state"
+      fi
       echo "block out log quick inet all"
       echo "block out log quick inet6 all"
     } > "${ANCHOR_FILE}"
@@ -356,12 +437,12 @@ EOF
       fi
     ) >/dev/null 2>&1 &
 
-    echo "Applied macOS PF guard (TUN=${TUN_IF}, ${#FIRST_HOPS[@]} first-hop rule(s), ${#MGMT_IPS[@]} management IP(s); flushed prior states & DNS)."
-    echo "Verify proxy connectivity, then run: sudo $0 commit (installs reboot persistence; auto-rollback in ${WATCHDOG_SECONDS}s)."
+    echo "Applied macOS PF guard (TUN=${TUN_IF}, core-direct=${ALLOW_CORE_DIRECT}, core-user=${CORE_PF_USER:-none}, ${#FIRST_HOPS[@]} first-hop rule(s), ${#MGMT_IPS[@]} management IP(s); flushed prior states & DNS)."
+    echo "Verify both domestic DIRECT sites and Claude proxy connectivity, then run: sudo $0 commit (installs reboot persistence; auto-rollback in ${WATCHDOG_SECONDS}s)."
     ;;
 
   *)
-    echo "Usage: $0 {apply|refresh-tun|status|commit|rollback} [--from-guard-plan DIR] [--first-hop IP:PORT[/tcp|udp]] [--management-ip IP] [--tun-if auto|utun4]" >&2
+    echo "Usage: $0 {apply|refresh-tun|status|commit|rollback} [--tun-if auto|utun4] [--core-uid auto|0] [--strict-first-hop-only] [--from-guard-plan DIR] [--first-hop IP:PORT[/tcp|udp]] [--management-ip IP]" >&2
     exit 2
     ;;
 esac

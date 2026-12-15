@@ -1,16 +1,27 @@
 #!/usr/bin/env bash
-# claude-env-shield — Linux nftables Fail-Closed Egress Guard v1.1.0 (IPv4 + IPv6 + Auto-TUN + refresh-tun + Guard-Plan + SSH Safety + Container-Safe Forward + systemd)
+# claude-env-shield — Linux nftables Fail-Closed Egress Guard v1.3.4 (Unified Core-Direct + IPv4/IPv6 Kill-Switch + Auto-TUN + refresh-tun + SSH Safety + Container-Safe Forward + systemd)
 #
 # Creates a dedicated `inet ces_guard` nftables table with:
+#   - Unified Core-Direct Standard (enabled by default, matching Windows v1.3.x & macOS pf-guard):
+#       * Allows ONLY the privileged Clash/Mihomo core system UID (auto-detected, default 0/root,
+#         verified != desktop login user UID) — or an explicit `--routing-mark <mark>` — to send
+#         IPv4 TCP/UDP outbound on physical NICs so Clash DIRECT rules (domestic websites/apps,
+#         remote control) and dynamic first-hops work natively at full speed!
+#       * Keeps ALL desktop user apps (browsers, Claude CLI/Desktop, Node, Bun, IDEs) 100%
+#         fail-closed (`policy drop`): if Clash/TUN stops, their physical-NIC traffic is dropped!
+#       * Pass `--strict-first-hop-only` with `--from-guard-plan` or `--first-hop` to opt into
+#         legacy first-hop-only mode (disables Clash DIRECT outbound on physical NICs).
 #   - `output` policy drop (loopback, auto-detected Clash TUN placed ABOVE LAN DNS block, non-DNS LAN, scoped DHCP, mgmt IPs, pinned IPv4 hops)
-#   - explicit drop of public/NAT64/multicast IPv6 & RFC1918 DNS 53/853; restricts fe80::/10 & fc00::/7 to ICMPv6 NDP (closes ULA DoH 443 bypass!)
+#   - explicit drop of public/NAT64/multicast IPv6 & RFC1918 DNS 53/853 (ABOVE core-direct so even root cannot leak IPv6 or router DNS!)
+#   - restricts fe80::/10 & fc00::/7 to ICMPv6 NDP (closes ULA DoH 443 bypass!)
 #   - `forward` policy drop WITH `ct state established,related accept` + local RFC1918 bridge traffic (stops Docker/Podman/KVM public escape WITHOUT breaking local container networking!)
-#   - `--from-guard-plan <RunDir>` (Python 3.9+ safe, zero f-string backslash bugs) + SSH lockout safety check + systemd-resolved cache flush
+#   - `--from-guard-plan <RunDir>` (Python 3.9+ safe, zero f-string backslash syntax bugs) + SSH lockout safety check + systemd-resolved cache flush
 #   - dynamic `nft` binary path & systemd `After=network-pre.target nftables.service ufw.service firewalld.service` so distro firewalls never flush us at boot
 #
 # Usage:
-#   sudo ./nft-guard.sh apply --from-guard-plan ./runs/plan [--management-ip 198.51.100.5] [--tun-if auto]
-#   sudo ./nft-guard.sh apply --first-hop 203.0.113.10:1080/tcp [--management-ip 198.51.100.5] [--tun-if Meta] [--watchdog 180]
+#   sudo ./nft-guard.sh apply [--tun-if auto] [--core-uid auto|0] [--routing-mark 6666] [--management-ip 198.51.100.5]
+#   sudo ./nft-guard.sh apply --strict-first-hop-only --from-guard-plan ./runs/plan [--management-ip 198.51.100.5]
+#   sudo ./nft-guard.sh apply --strict-first-hop-only --first-hop 203.0.113.10:1080/tcp [--tun-if Meta] [--watchdog 180]
 #   sudo ./nft-guard.sh status
 #   sudo ./nft-guard.sh commit
 #   sudo ./nft-guard.sh rollback
@@ -28,6 +39,9 @@ TUN_IF="auto"
 SKIP_IF_CHECK=0
 ALLOW_SSH_DROP=0
 ALLOW_PRIVATE_LAN=1
+ALLOW_CORE_DIRECT=1
+CORE_UID="auto"
+ROUTING_MARK=""
 GUARD_PLAN_DIR=""
 FIRST_HOPS=()
 MGMT_IPS=()
@@ -62,6 +76,28 @@ detect_clash_tun() {
     if [[ -z "${detected}" ]]; then
       detected="$(ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^(Meta|Mihomo|FlClash|clash[0-9]*)$/ { print $2; exit }')"
     fi
+  fi
+  echo "${detected}"
+}
+
+detect_desktop_uid() {
+  if [[ -n "${SUDO_UID:-}" && "${SUDO_UID}" != "0" ]]; then
+    echo "${SUDO_UID}"
+    return 0
+  fi
+  echo ""
+}
+
+detect_proxy_core_uid() {
+  local detected=""
+  if command -v ps >/dev/null 2>&1; then
+    detected="$(ps -eo uid=,comm= 2>/dev/null | awk '
+      {
+        u=$1; $1=""; c=tolower($0);
+        if (c ~ /(verge-mihomo|mihomo|clash-meta|flclashcore|clash-nyanpasu|\/clash$|^ *clash$)/) {
+          print u; exit
+        }
+      }')"
   fi
   echo "${detected}"
 }
@@ -108,7 +144,7 @@ check_ssh_lockout() {
     return 0
   fi
   local mip
-  for mip in "${MGMT_IPS[@]}"; do
+  for mip in ${MGMT_IPS[@]+"${MGMT_IPS[@]}"}; do
     if [[ "${mip}" == "${ssh_ip}" || "${mip}" == "${ssh_ip}/32" ]]; then
       return 0
     fi
@@ -131,6 +167,10 @@ while [[ $# -gt 0 ]]; do
     --allow-ssh-drop)   ALLOW_SSH_DROP=1; shift ;;
     --no-private-lan)   ALLOW_PRIVATE_LAN=0; shift ;;
     --allow-private-lan) ALLOW_PRIVATE_LAN=1; shift ;;
+    --core-uid)         CORE_UID="$2"; shift 2 ;;
+    --routing-mark)     ROUTING_MARK="$2"; shift 2 ;;
+    --allow-core-direct) ALLOW_CORE_DIRECT=1; shift ;;
+    --strict-first-hop-only) ALLOW_CORE_DIRECT=0; shift ;;
     --watchdog)         WATCHDOG_SECONDS="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -223,8 +263,34 @@ EOF
     if [[ -n "${GUARD_PLAN_DIR}" ]]; then
       load_guard_plan_hops "${GUARD_PLAN_DIR}"
     fi
-    if [[ "${#FIRST_HOPS[@]}" -eq 0 ]]; then
-      echo "ERROR: Provide --from-guard-plan <RunDir> or at least one --first-hop <IPv4:PORT[/tcp|udp]>" >&2
+    RESOLVED_CORE_UID=""
+    if [[ "${ALLOW_CORE_DIRECT}" -eq 1 ]]; then
+      if [[ -n "${ROUTING_MARK}" ]]; then
+        if [[ ! "${ROUTING_MARK}" =~ ^(0x[0-9A-Fa-f]+|[0-9]+)$ ]]; then
+          echo "ERROR: Invalid --routing-mark '${ROUTING_MARK}'. Expected decimal or 0x-hex fwmark." >&2
+          exit 2
+        fi
+      else
+        RESOLVED_CORE_UID="${CORE_UID}"
+        if [[ "${RESOLVED_CORE_UID}" == "auto" ]]; then
+          RESOLVED_CORE_UID="$(detect_proxy_core_uid)"
+          if [[ -z "${RESOLVED_CORE_UID}" ]]; then
+            RESOLVED_CORE_UID="0"
+          fi
+        fi
+        if [[ ! "${RESOLVED_CORE_UID}" =~ ^[0-9]+$ ]]; then
+          echo "ERROR: Invalid --core-uid '${RESOLVED_CORE_UID}'. Expected 'auto' or a numeric system UID (e.g. 0)." >&2
+          exit 2
+        fi
+        DESKTOP_UID="$(detect_desktop_uid)"
+        if [[ -n "${DESKTOP_UID}" && "${RESOLVED_CORE_UID}" == "${DESKTOP_UID}" && "${RESOLVED_CORE_UID}" != "0" ]]; then
+          echo "ERROR: Proxy core is running as your desktop user UID (${RESOLVED_CORE_UID}); allowing that UID would let browsers/Claude bypass TUN!" >&2
+          echo "Run Clash/Mihomo as root/service user (or set Mihomo routing-mark + pass --routing-mark <mark>), or use --strict-first-hop-only --from-guard-plan <RunDir>." >&2
+          exit 2
+        fi
+      fi
+    elif [[ "${#FIRST_HOPS[@]}" -eq 0 ]]; then
+      echo "ERROR: In --strict-first-hop-only mode, provide --from-guard-plan <RunDir> or at least one --first-hop <IPv4:PORT[/tcp|udp]>" >&2
       exit 2
     fi
     check_ssh_lockout
@@ -269,10 +335,10 @@ EOF
       fi
       # Scoped DHCP only (prevents UDP/67 exfiltration to public IPs!)
       echo "    oifname != \"${TUN_IF}\" ip daddr { 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp sport 68 udp dport 67 accept"
-      for mip in "${MGMT_IPS[@]}"; do
+      for mip in ${MGMT_IPS[@]+"${MGMT_IPS[@]}"}; do
         echo "    ip daddr ${mip} accept"
       done
-      for hop in "${FIRST_HOPS[@]}"; do
+      for hop in ${FIRST_HOPS[@]+"${FIRST_HOPS[@]}"}; do
         if [[ "${hop}" == */* ]]; then
           ip_port="${hop%/*}"
           proto="$(printf '%s' "${hop##*/}" | tr '[:upper:]' '[:lower:]')"
@@ -288,6 +354,16 @@ EOF
         port="${ip_port##*:}"
         echo "    ip daddr ${ip} ${proto} dport ${port} accept"
       done
+      if [[ "${ALLOW_CORE_DIRECT}" -eq 1 ]]; then
+        # Unified Core-Direct: allow ONLY the privileged Clash/Mihomo core UID (or explicit fwmark)
+        # on IPv4 TCP/UDP so Clash DIRECT rules (CN sites/apps) & dynamic proxy hops work natively
+        # while all desktop user apps (browsers, Claude, Node, IDEs) remain 100% fail-closed!
+        if [[ -n "${ROUTING_MARK}" ]]; then
+          echo "    meta mark ${ROUTING_MARK} meta nfproto ipv4 meta l4proto { tcp, udp } accept"
+        elif [[ -n "${RESOLVED_CORE_UID}" ]]; then
+          echo "    meta skuid ${RESOLVED_CORE_UID} meta nfproto ipv4 meta l4proto { tcp, udp } accept"
+        fi
+      fi
       echo "    counter drop"
       echo "  }"
       echo "  chain forward {"
@@ -316,12 +392,12 @@ EOF
       fi
     ) >/dev/null 2>&1 &
 
-    echo "Applied Linux nftables guard (TUN=${TUN_IF}, ${#FIRST_HOPS[@]} first-hop rule(s), container-safe forward chain locked, DNS cache flushed)."
-    echo "Verify proxy connectivity, then run: sudo $0 commit (installs reboot persistence; auto-rollback in ${WATCHDOG_SECONDS}s)."
+    echo "Applied Linux nftables guard (TUN=${TUN_IF}, core-direct=${ALLOW_CORE_DIRECT}, core-uid=${RESOLVED_CORE_UID:-none}, routing-mark=${ROUTING_MARK:-none}, container-safe forward chain locked, DNS cache flushed)."
+    echo "Verify both domestic DIRECT sites and Claude proxy connectivity, then run: sudo $0 commit (installs reboot persistence; auto-rollback in ${WATCHDOG_SECONDS}s)."
     ;;
 
   *)
-    echo "Usage: $0 {apply|refresh-tun|status|commit|rollback} [--from-guard-plan DIR] [--first-hop IP:PORT[/tcp|udp]] [--management-ip IP] [--tun-if auto|Meta] [--no-private-lan]" >&2
+    echo "Usage: $0 {apply|refresh-tun|status|commit|rollback} [--tun-if auto|Meta] [--core-uid auto|0] [--routing-mark MARK] [--strict-first-hop-only] [--from-guard-plan DIR] [--first-hop IP:PORT[/tcp|udp]] [--management-ip IP]" >&2
     exit 2
     ;;
 esac

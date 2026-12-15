@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.3.3）
+# claude-env-shield（中文说明 · v1.3.4）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@
 
 ---
 
-## `v1.3.3` 全景能力矩阵
+## `v1.3.4` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -26,7 +26,7 @@
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
 | **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台的修复命令；Clash 启动配置 / 合成配置 / 在线内核三方漂移对比；纯 Python RFC 5389 STUN UDP 与 HTTP 代理（或透明 VPN 直连）出口 SHA-256 哈希一致性验证；脱敏 ASN 与归属地区/时区比对；语义级 Anthropic 边缘探测（精准区分真 `api.anthropic.com` 403/451、地区封禁与 WAF 1020 硬拒绝 vs Python 无头探针触发的 `claude.ai` 常规 `cf-mitigated: challenge`，消除干净住宅 IP 误扣 25 分假红）；**401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
 | **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写脚本与 YAML，强制切换 `tun.stack: mixed`（消除 `gvisor` 吞吐卡顿）；最顶层锁死 Claude / Anthropic / Stripe / Cloudflare / STUN 走静态住宅出口 + 专用 `127.0.0.1:7898` 监听，**并在检测到本地 `geosite.dat` / `geoip.dat`（或 `Country.mmdb` / `geoip.metadb`）时自动在 `MATCH` 前幂等补齐缺失的 `GEOSITE,cn,DIRECT`、`DOMAIN-SUFFIX,cn,DIRECT`、`GEOIP,CN,DIRECT`**（支持 `--no-cn-direct` 关闭），同时原生保留运行中远程控制 `PROCESS-PATH` 直连，让国内网站、百度网盘全子进程、微信、QQ、UU远程天然直连，DNS 全程走海外加密 DoH 零泄露；实时检测冲突游戏加速器与国产/内置浏览器 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
-| **8. 统一 Claude 精准断网锁 + 本地 Web 控制台** | **一套统一标准适配所有 Windows 电脑（含远程控制主机）**：保持系统 `DefaultOutboundAction = Allow`（所有国内软件与 UU远程/ToDesk/向日葵/RDP 原生 P2P UDP 100% 满速直连、永不断远程、无需 5 秒白名单守护），仅对 **Claude CLI/Desktop、全部浏览器、Node/Bun 与主流 IDE（VS Code/Cursor/Windsurf）** 在物理网卡挂显式公网 IPv4 + 局域网 DNS `Block` 规则（`CES-ClaudeGuard-Block-*`）并保留全局公网 IPv6 阻断（`CES-Block-Public-IPv6-Direct`），且自动无损迁移旧版全机阻断防火墙；**macOS `pf`** 与 **Linux `nftables`** 断网锁；仅监听 `127.0.0.1` 的暗色 Web 面板与 AI Agent Skill | `scripts/windows/replicate-protection.ps1`、`scripts/windows/ipv4-guard.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
+| **8. 三端统一精准断网锁 + 本地 Web 控制台** | **一套统一标准覆盖 Windows / macOS / Linux**：Windows（`replicate-protection.ps1`）保持 `DefaultOutboundAction = Allow`，仅对 Claude/浏览器/Node/IDE 下发物理网卡 IPv4 `Block` + 全局 IPv6 阻断；**macOS `pf-guard.sh` 与 Linux `nft-guard.sh`（`v1.3.4`）**仅放行特权代理内核系统用户（`user root` / `meta skuid` 或 `--routing-mark`，校验 ≠ 桌面登录用户）的物理网卡 IPv4 出站，让 **Clash 全部国内直连规则（百度、淘宝、腾讯、微信、QQ、飞书、钉钉）与动态订阅节点 100% 满速可用**，同时保持公网 IPv6、物理网卡本地 DNS 53/853 与所有桌面进程（浏览器/Claude/Node/IDE）断 TUN 即 100% 阻断防泄露；仅监听 `127.0.0.1` 的暗色 Web 面板与 AI Agent Skill | `scripts/windows/replicate-protection.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
 
 ---
 
@@ -136,18 +136,17 @@ ces triage --code 403 --run-probes
   ```
 - **Windows 分步运维与压测手册（看门狗 + WFP 5157 压测）**：详见 [docs/WINDOWS_FAIL_CLOSED_GUIDE.md](docs/WINDOWS_FAIL_CLOSED_GUIDE.md)。
   - 故障压测示例（管理员 PowerShell）：`.\scripts\windows\fault-acceptance.ps1 -Scenario core-stop -RunDir .\runs\guard-01 -DurationSeconds 60 -AllowDisruption`
-- **macOS（`pf` 锚点断网锁，10 秒周期守护自动追踪 `utunX` 漂移与 IPv4/IPv6 SSH 防断连）**：
+- **macOS（`pf` 锚点断网锁，统一核心直连标准：完整保留 Clash 国内网站/软件 `DIRECT` 规则，桌面浏览器/Claude 断 TUN 仍 100% 阻断，10 秒周期守护自动追踪 `utunX` 漂移与 SSH 防断连）**：
   ```bash
-  ces guard-plan --clash-yaml <你的运行时YAML路径> --resolve-domain-hops --out-dir ./runs/plan
-  sudo ./scripts/macos/pf-guard.sh apply --from-guard-plan ./runs/plan
-  # 运行 ces probe 确认代理连通后，执行 commit 固化开机 LaunchDaemon 并解除自动回滚看门狗：
+  # 一条命令直接生效（自动探测 Clash utunX 与 root 内核 UID，无需手填节点 IP）：
+  sudo ./scripts/macos/pf-guard.sh apply
+  # 验证国内直连网站与 ces probe 均正常后，执行 commit 固化开机 LaunchDaemon 并解除看门狗（普通用户跑 ces doctor 即达 100/100）：
   sudo ./scripts/macos/pf-guard.sh commit
   ```
-- **Linux（`nftables` 断网锁，自动识别 TUN、支持 `refresh-tun`、保留容器本地桥接与 SSH 防断连）**：
+- **Linux（`nftables` 断网锁，统一核心直连标准：按特权内核 UID 或 `--routing-mark` 放行 Clash `DIRECT`，保留容器本地桥接与 SSH 防断连）**：
   ```bash
-  ces guard-plan --clash-yaml <你的运行时YAML路径> --resolve-domain-hops --out-dir ./runs/plan
-  sudo ./scripts/linux/nft-guard.sh apply --from-guard-plan ./runs/plan --management-ip <你的SSH客户端IP>
-  # 运行 ces probe 确认代理连通后，执行 commit 固化 systemd 服务并解除自动回滚看门狗：
+  sudo ./scripts/linux/nft-guard.sh apply --management-ip <你的SSH客户端IP>
+  # 验证国内直连与 ces probe 均正常后，执行 commit 固化 systemd 服务并解除看门狗：
   sudo ./scripts/linux/nft-guard.sh commit
   ```
 - **VM / WSL / 独立 VPS 隔离指南**：见 [docs/VM_VPS_ISOLATION_GUIDE.md](docs/VM_VPS_ISOLATION_GUIDE.md)。

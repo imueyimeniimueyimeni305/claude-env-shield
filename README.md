@@ -17,9 +17,9 @@
 
 ---
 
-## Capability Matrix (`v1.3.3`)
+## Capability Matrix (`v1.3.4`)
 
-| Pillar | Capabilities Included in `v1.3.3` | Commands / Scripts |
+| Pillar | Capabilities Included in `v1.3.4` | Commands / Scripts |
 |---|---|---|
 | **1. Auto-Discovery & Global Config** | Automatically detects installed Clash/Mihomo clients (Clash Verge Rev, Mihomo Party `work/config.yaml` without touching GUI `config.yaml`, FlClash `com.follow\clash`, Nyanpasu, standalone Mihomo; HTTP, Windows Named Pipe, Unix Domain Socket with chunked transfer support, `0.0.0.0` loopback), infers custom residential & upstream groups (**single-hop** or **chained**) without listener hijacking, preserves user `hosts:` and supports `--hosts-from-plan` to eliminate split-DNS drift, auto-bumps colliding listener ports, routes CN rules safely after stripping `DIRECT`, supports `external-proxy` / `vpn` / `none` modes without `preflight` deadlocks, and aligns timezones across 80+ global regions | `ces init --save`, `ces config show`, `ces align --from-proxy --apply` |
 | **2. Fail-Closed Post-Ban Reset, Ban Ledger & Strict Pre-Flight Gate** | Records SHA-256 digests of banned exit IPs (`/32` + `/24` warning), browser/identity slots, and banned email hashes (for global + local `git config user.email` collision detection) in `~/.ces-state/ban-ledger.json` (`0600`); **`ces reset-wizard --apply`** fails closed if banned IP cannot be probed, isolates per-DB SQLite errors, handles live Clash log locks, cleans macOS Safari `Cookies.binarycookies` + `History.db` + sandbox storage, Firefox `places.sqlite` Gecko triggers + `logins.json`, Chromium `History`/`downloads`/`Login Data`/`Preferences`/`WebStorage` buckets, Windows WSL (preserving protected `skills/`/`hooks/`), `HKCU\Environment` `CLAUDE_CONFIG_DIR`, `.mcp.json` nested tokens & `~/.mcp-auth`; **`ces preflight`** strictly blocks stopped/unverified WSL2, polluted `ces-slot:*` profiles, unpurged `~/.ces-backups`, true OS-vs-exit TZ drift (ignoring `TZ` env), and any unreachable/403/451 Anthropic endpoint; **`ces backups purge --apply --shred`** zero-overwrites & deletes read-only backups safely | `ces reset-wizard --banned-slot <old> --purge-all-claude-dir --apply`, `ces backups purge --apply --shred`, `ces preflight --target-slot <new> --bind-slot` |
@@ -28,7 +28,7 @@
 | **5. Multi-Slot Identity, Isolated Browser & Sessions** | Archive & switch named local Claude identity slots cleanly; launch **native signed Chrome/Edge** with isolated `--user-data-dir` + auto-resolved proxy (and automatic WebRTC non-proxied UDP protection when not using TUN); backup & clean **only** `claude.ai`/`anthropic.com` browser storage; per-project session disk explorer & selective pruner | `ces identity save/list/switch/delete`, `ces browser launch --slot slot-a`, `ces browser clean-sites --apply`, `ces sessions list`, `ces sessions prune --older-than-days 30 --apply` |
 | **6. Health Score (0–100), Probes & Triage** | Deterministic **0–100 Health Score (A–F)**; 3-way Clash runtime drift audit (startup YAML vs synthesized YAML vs live Mihomo kernel); pure-Python RFC 5389 STUN UDP vs HTTP proxy (or transparent VPN `direct`) SHA-256 egress match; redacted ASN/geo-timezone check; semantic Anthropic endpoint reachability (distinguishes real `api.anthropic.com` 403/451, `451`/`/unavailable` geo-blocks & WAF `1020` hard denials from expected Cloudflare managed JS challenge on Python headless `claude.ai` probes); **401/403/429/529** root-cause triage | `ces doctor --run-probes`, `ces probe`, `ces triage --code 403 --run-probes` |
 | **7. Zero-Manual-Step Clash Hot-Hardening (Unified Standard)** | Auto-discovers your active Clash JS override script via `profiles.yaml`, backs it up, enforces `tun.stack: mixed` (eliminating `gvisor` relay bottlenecks), pins AI / anti-fraud / WebRTC STUN domains at the top to `Residential-Exit` + dedicated `127.0.0.1:7898` listener, **automatically completes missing `GEOSITE,cn,DIRECT` / `DOMAIN-SUFFIX,cn,DIRECT` / `GEOIP,CN,DIRECT` rules right before `MATCH` whenever local `geosite.dat` / `geoip.dat` (or `Country.mmdb` / `geoip.metadb`) exist** (opt-out via `--no-cn-direct`), keeps running remote-control `PROCESS-PATH` routing **DIRECT** so all domestic apps, websites & child processes work natively while browsers/Claude stay 100% locked behind overseas DoH & residential exit, and hot-reloads Mihomo without restarting | `ces clash-harden --apply`, `ces app-direct audit`, `scripts/windows/replicate-protection.ps1` |
-| **8. Unified Claude-Scoped Kill-Switch & Web UI** | One unified Windows standard (`replicate-protection.ps1`): keeps `DefaultOutboundAction = Allow` so domestic apps (BaiduNetdisk & child processes, WeChat, QQ) and native P2P UDP remote control (UU Remote, ToDesk, Sunlogin, RDP) **never disconnect or need a 5-second learning daemon**, while enforcing explicit physical-NIC Outbound `Block` rules (`CES-ClaudeGuard-Block-*`) strictly on Claude CLI/Desktop, all browsers, Node/Bun, and AI IDEs (public IPv4 + LAN DNS 53/853) plus global public IPv6 block (`CES-Block-Public-IPv6-Direct`) and auto-migrating any legacy host-wide block setups; **macOS `pf`** & **Linux `nftables`** kill-switches; loopback-only dark-mode Web Dashboard + AI Agent Skill | `scripts/windows/replicate-protection.ps1`, `scripts/windows/ipv4-guard.ps1`, `scripts/macos/pf-guard.sh`, `scripts/linux/nft-guard.sh`, `ces ui --open` |
+| **8. Unified Cross-Platform Kill-Switch & Web UI** | One unified standard across **Windows / macOS / Linux**: Windows (`replicate-protection.ps1`) keeps `DefaultOutboundAction = Allow` while enforcing physical-NIC IPv4 `Block` rules strictly on Claude/browsers/Node/IDEs + global IPv6 block; **macOS `pf-guard.sh` & Linux `nft-guard.sh` (`v1.3.4`)** allow ONLY the privileged Clash/Mihomo core system UID (`user root` / `meta skuid` or `--routing-mark`, verified != desktop user) on physical-NIC IPv4 so **all Clash `DIRECT` domestic websites/apps (Baidu, Taobao, WeChat, QQ, etc.) & dynamic subscriptions work at full speed**, while keeping public IPv6, physical LAN DNS 53/853, and all desktop apps (browsers/Claude/Node/IDEs) 100% fail-closed if TUN ever stops; loopback-only dark-mode Web Dashboard + AI Agent Skill | `scripts/windows/replicate-protection.ps1`, `scripts/macos/pf-guard.sh`, `scripts/linux/nft-guard.sh`, `ces ui --open` |
 
 ---
 
@@ -169,18 +169,17 @@ ces triage --code 403 --run-probes
   # Or simply right-click scripts\windows\run-admin-protection.cmd -> "Run as administrator"!
   ```
 - **Windows Step-by-Step Runbook (Watchdog + WFP 5157 Fault Acceptance)**: See [docs/WINDOWS_FAIL_CLOSED_GUIDE.md](docs/WINDOWS_FAIL_CLOSED_GUIDE.md).
-- **macOS (`pf` anchor kill-switch — continuous 10s `utunX` watcher across reboot/sleep & IPv4/IPv6 SSH safety)**:
+- **macOS (`pf` anchor kill-switch — unified Core-Direct preserves all Clash `DIRECT` domestic websites/apps while keeping browsers/Claude 100% fail-closed if TUN drops, with 10s `utunX` watcher & IPv4/IPv6 SSH safety)**:
   ```bash
-  ces guard-plan --clash-yaml <your-runtime-yaml> --resolve-domain-hops --out-dir ./runs/plan
-  sudo ./scripts/macos/pf-guard.sh apply --from-guard-plan ./runs/plan
-  # Verify `ces probe` succeeds, then commit (installs reboot LaunchDaemon & disarms watchdog):
+  # One command (auto-detects Clash utunX & root core UID; pass --strict-first-hop-only --from-guard-plan <dir> to disable Clash DIRECT):
+  sudo ./scripts/macos/pf-guard.sh apply
+  # Verify both domestic DIRECT sites and `ces probe` succeed, then commit (installs reboot LaunchDaemon & disarms watchdog):
   sudo ./scripts/macos/pf-guard.sh commit
   ```
-- **Linux (`nftables` kill-switch — auto-detects Clash TUN, `refresh-tun`, preserves local Docker bridges & SSH safety)**:
+- **Linux (`nftables` kill-switch — unified Core-Direct via privileged core UID / `--routing-mark`, preserves Clash `DIRECT` & local Docker bridges with SSH safety)**:
   ```bash
-  ces guard-plan --clash-yaml <your-runtime-yaml> --resolve-domain-hops --out-dir ./runs/plan
-  sudo ./scripts/linux/nft-guard.sh apply --from-guard-plan ./runs/plan --management-ip <YOUR_SSH_CLIENT_IP>
-  # Verify `ces probe` succeeds, then commit (installs systemd unit & disarms watchdog):
+  sudo ./scripts/linux/nft-guard.sh apply --management-ip <YOUR_SSH_CLIENT_IP>
+  # Verify both domestic DIRECT sites and `ces probe` succeed, then commit (installs systemd unit & disarms watchdog):
   sudo ./scripts/linux/nft-guard.sh commit
   ```
 - **VM / WSL / Dedicated VPS Isolation**: See [docs/VM_VPS_ISOLATION_GUIDE.md](docs/VM_VPS_ISOLATION_GUIDE.md).

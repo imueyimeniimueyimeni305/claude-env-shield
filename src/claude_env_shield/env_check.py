@@ -899,7 +899,7 @@ def run_doctor(
                     "firewall_macos_pf_inactive",
                     20,
                     "macOS pf fail-closed anchor `com.claude-env-shield` is not active.",
-                    "Run `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>`.",
+                    "Run `sudo bash scripts/macos/pf-guard.sh apply` (then `commit` after verifying Baidu & Claude).",
                 )
         elif plat.startswith("linux"):
             if not fw_guard.get("nft_ces_guard_active"):
@@ -907,7 +907,7 @@ def run_doctor(
                     "firewall_linux_nft_inactive",
                     20,
                     "Linux nftables table `inet ces_guard` is not active.",
-                    "Run `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>`.",
+                    "Run `sudo bash scripts/linux/nft-guard.sh apply` (then `commit` after verifying domestic DIRECT & Claude).",
                 )
     elif not skip_firewall and isinstance(fw_guard, dict) and fw_guard.get("requires_admin") and not fw_guard.get("available"):
         penalize(
@@ -922,9 +922,9 @@ def run_doctor(
             15,
             f"Could not verify active {plat} kill-switch firewall without root and no committed guard service is loaded.",
             (
-                "Run `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>` & `commit` (or run check with sudo / --skip-firewall)."
+                "Run `sudo bash scripts/macos/pf-guard.sh apply` & `commit` (or run check with sudo / --skip-firewall)."
                 if plat == "darwin"
-                else "Run `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>` & `commit` (or run check with sudo / --skip-firewall)."
+                else "Run `sudo bash scripts/linux/nft-guard.sh apply` & `commit` (or run check with sudo / --skip-firewall)."
             ),
         )
 
@@ -1042,9 +1042,9 @@ def run_doctor(
                 "Apply `scripts/windows/ipv6-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01`."
                 if plat == "win32"
                 else (
-                    "Apply `sudo bash scripts/macos/pf-guard.sh apply --first-hop <IPv4:PORT/tcp>`."
+                    "Apply `sudo bash scripts/macos/pf-guard.sh apply`."
                     if plat == "darwin"
-                    else "Apply `sudo bash scripts/linux/nft-guard.sh apply --first-hop <IPv4:PORT/tcp>`."
+                    else "Apply `sudo bash scripts/linux/nft-guard.sh apply`."
                 )
             )
             penalize(
