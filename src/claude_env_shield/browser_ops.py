@@ -135,6 +135,11 @@ def prepare_isolated_profile(
             "browser": {"signin": {"allowed_on_next_startup": False}},
             "credentials_enable_service": False,
             "autofill": {"profile_enabled": False, "credit_card_enabled": False},
+            "webrtc": {
+                "ip_handling_policy": "disable_non_proxied_udp",
+                "multiple_routes_enabled": False,
+                "nonproxied_udp_enabled": False,
+            },
             "profile": {
                 "default_content_setting_values": {
                     "geolocation": 2,
@@ -159,6 +164,17 @@ def prepare_isolated_profile(
                 if existing.get("credentials_enable_service") is not False:
                     existing["credentials_enable_service"] = False
                     changed = True
+                wrtc = existing.setdefault("webrtc", {})
+                if isinstance(wrtc, dict):
+                    if wrtc.get("ip_handling_policy") != "disable_non_proxied_udp":
+                        wrtc["ip_handling_policy"] = "disable_non_proxied_udp"
+                        changed = True
+                    if wrtc.get("multiple_routes_enabled") is not False:
+                        wrtc["multiple_routes_enabled"] = False
+                        changed = True
+                    if wrtc.get("nonproxied_udp_enabled") is not False:
+                        wrtc["nonproxied_udp_enabled"] = False
+                        changed = True
                 prof = existing.setdefault("profile", {})
                 if isinstance(prof, dict):
                     dcsv = prof.setdefault("default_content_setting_values", {})

@@ -453,6 +453,54 @@ def inspect_clash_runtime_state(
         for ns in dns_nameservers
     )
     has_quic_reject = any("UDP" in r and "443" in r and "REJECT" in r for r in rt_rules)
+
+    # Audit STUN UDP anti-leak precedence vs broad website/geo DIRECT rules
+    # (prevents domestic STUN servers like stun.qq.com:3478 / stun.miwifi.com:3478 from hitting DIRECT!)
+    cn_rs_names = {"CN", "CNCIDR", "CN-CIDR", "CHINA", "CHINA-IP", "CHINA-DOMAIN", "DIRECT", "GEOLOCATION-CN", "GFW-DIRECT"}
+    broad_direct_indices: List[int] = []
+    first_global_stun_guard_idx: Optional[int] = None
+    first_any_stun_idx: Optional[int] = None
+    for idx, r in enumerate(rt_rules):
+        parts = [p.strip() for p in r.split(",")]
+        if len(parts) < 2:
+            continue
+        kind = parts[0]
+        payload = parts[1]
+        # Determine action (skip trailing NO-RESOLVE / SRC)
+        act_idx = len(parts) - 1
+        while act_idx > 1 and parts[act_idx] in ("NO-RESOLVE", "SRC"):
+            act_idx -= 1
+        action = parts[act_idx] if act_idx >= 1 else ""
+
+        is_broad_direct = action in ("DIRECT", "COMPATIBLE") and (
+            (kind == "GEOIP" and payload == "CN")
+            or (kind == "GEOSITE" and payload in ("CN", "GEOLOCATION-CN"))
+            or (kind == "DOMAIN-SUFFIX" and payload in ("CN", "QQ.COM", "MIWIFI.COM", "MI.COM"))
+            or (kind == "RULE-SET" and (payload in cn_rs_names or payload.endswith("-CN") or payload.startswith("CN-")))
+        )
+        if is_broad_direct:
+            broad_direct_indices.append(idx)
+
+        is_non_direct = action not in ("", "DIRECT", "COMPATIBLE")
+        is_global_stun_guard = is_non_direct and (
+            (kind == "DOMAIN-KEYWORD" and payload == "STUN")
+            or ("UDP" in r and "3478" in r)
+            or (kind == "DST-PORT" and payload == "3478")
+            or (kind == "NETWORK" and payload == "UDP" and action == "REJECT")
+        )
+        is_any_stun = is_global_stun_guard or (is_non_direct and "STUN." in r)
+        if is_global_stun_guard and first_global_stun_guard_idx is None:
+            first_global_stun_guard_idx = idx
+        if is_any_stun and first_any_stun_idx is None:
+            first_any_stun_idx = idx
+
+    first_broad_direct_idx = broad_direct_indices[0] if broad_direct_indices else None
+    stun_guard_cutoff = first_global_stun_guard_idx if first_global_stun_guard_idx is not None else first_any_stun_idx
+    direct_before_stun = (
+        sum(1 for i in broad_direct_indices if i < stun_guard_cutoff)
+        if stun_guard_cutoff is not None
+        else len(broad_direct_indices)
+    )
     listener_ports: List[int] = []
     for item in rt_cfg.get("listeners") or []:
         if isinstance(item, dict) and "port" in item:
@@ -470,6 +518,8 @@ def inspect_clash_runtime_state(
         "dns_has_nameserver_policy": bool(dns_policy),
         "sniffer_enable": bool(rt_sniffer.get("enable", False)),
         "has_quic_udp443_reject": has_quic_reject,
+        "has_global_stun_guard": first_global_stun_guard_idx is not None,
+        "direct_rules_before_stun_guard": direct_before_stun,
         "listeners_ports": listener_ports,
     }
     if not rt_dns and result["runtime_file"]["tun_enable"]:
@@ -486,6 +536,14 @@ def inspect_clash_runtime_state(
         result["drift_findings"].append("dns_nameserver_policy_split_risk")
     if rt_rules and not has_quic_reject:
         result["drift_findings"].append("quic_udp443_reject_missing")
+    if first_broad_direct_idx is not None:
+        if first_global_stun_guard_idx is not None and first_broad_direct_idx < first_global_stun_guard_idx:
+            result["drift_findings"].append("stun_preceded_by_direct_rules")
+        elif first_global_stun_guard_idx is None:
+            if first_any_stun_idx is not None and first_broad_direct_idx < first_any_stun_idx:
+                result["drift_findings"].append("stun_preceded_by_direct_rules")
+            else:
+                result["drift_findings"].append("stun_udp_guard_missing_with_direct_rules")
     if not result["runtime_file"]["tun_enable"]:
         result["drift_findings"].append("runtime_tun_disabled")
     elif not result["runtime_file"]["tun_auto_route"]:

@@ -45,7 +45,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v134_version_and_macos_pf_core_direct_invariants() -> None:
-    assert __version__ == "1.3.4"
+    assert tuple(int(x) for x in __version__.split(".")) >= (1, 3, 4)
 
     pf_path = REPO_ROOT / "scripts" / "macos" / "pf-guard.sh"
     pf_bytes = pf_path.read_bytes()

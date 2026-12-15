@@ -1,4 +1,4 @@
 """claude-env-shield: Local environment hygiene, fail-closed egress guard, and leak verification."""
 
-__version__ = "1.3.4"
+__version__ = "1.3.5"
 __all__ = ["__version__"]

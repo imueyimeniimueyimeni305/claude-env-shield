@@ -12,6 +12,7 @@ Design principles:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import http.client
 import ipaddress
@@ -39,7 +40,11 @@ STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020
 DEFAULT_STUN_SERVERS: Sequence[Tuple[str, int]] = (
     ("stun.cloudflare.com", 3478),
     ("stun.l.google.com", 19302),
+    ("stun.qq.com", 3478),
+    ("stun.miwifi.com", 3478),
 )
+
+_DOMESTIC_STUN_CANARY_HOSTS = frozenset({"stun.qq.com", "stun.miwifi.com"})
 
 _DATACENTER_ORG_RE = re.compile(
     r"(?i)\b(amazon|aws|google cloud|gcp|microsoft|azure|digitalocean|linode|akamai|"
@@ -751,10 +756,24 @@ def run_network_probes(
 ) -> Dict[str, Any]:
     """Run privacy-safe HTTP/SOCKS5 proxy, STUN UDP, DNS leak, QUIC, ASN/geo, Anthropic & IPv6 probes."""
     raw_proxy_ip, http_res = probe_http_proxy_egress(proxy_url)
-    stun_results: List[Dict[str, Any]] = [
-        probe_stun_udp(host, port, expected_proxy_ip=raw_proxy_ip)
-        for host, port in stun_servers
-    ]
+    stun_list = list(stun_servers)
+    if len(stun_list) > 1:
+        def _probe_one(item: Tuple[str, int]) -> Dict[str, Any]:
+            h, p = item
+            r = probe_stun_udp(h, p, expected_proxy_ip=raw_proxy_ip, timeout=2.5, retries=0)
+            if h.lower() in _DOMESTIC_STUN_CANARY_HOSTS:
+                r["canary"] = "domestic_direct_leak_check"
+            return r
+
+        with ThreadPoolExecutor(max_workers=min(6, len(stun_list))) as pool:
+            stun_results: List[Dict[str, Any]] = list(pool.map(_probe_one, stun_list))
+    else:
+        stun_results = []
+        for host, port in stun_list:
+            r = probe_stun_udp(host, port, expected_proxy_ip=raw_proxy_ip)
+            if host.lower() in _DOMESTIC_STUN_CANARY_HOSTS:
+                r["canary"] = "domestic_direct_leak_check"
+            stun_results.append(r)
     responding = [r for r in stun_results if r.get("ok")]
     any_stun_mismatch = any(r.get("matches_proxy_egress") is False for r in responding)
     all_stun_match = bool(responding) and not any_stun_mismatch and all(

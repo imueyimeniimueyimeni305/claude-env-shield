@@ -36,6 +36,7 @@ from .guard_config import (
     RESIDENTIAL_PINNED_DOMAINS,
     TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES,
     build_pinned_domain_quic_reject_rules,
+    build_stun_egress_rules,
     harden_clash_config,
     harden_clash_dns_config_yaml,
 )
@@ -193,6 +194,7 @@ def build_hardening_js_block(
     pinned_quic_rules = build_pinned_domain_quic_reject_rules()
     pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
     global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
+    stun_egress_rules = build_stun_egress_rules(residential_group)
     cn_direct_rules: List[str] = []
     if inject_cn_geosite:
         cn_direct_rules.append("GEOSITE,cn,DIRECT")
@@ -245,6 +247,7 @@ def build_hardening_js_block(
         f"    const PINNED_QUIC_REJECT = {json.dumps(pinned_quic_rules, ensure_ascii=False)};\n"
         f"    const PINNED_DOMAINS = {json.dumps(pinned_domain_rules, ensure_ascii=False)};\n"
         f"    const GLOBAL_QUIC_REJECT = {json.dumps(global_quic_rules, ensure_ascii=False)};\n"
+        f"    const STUN_EGRESS_RULES = {json.dumps(stun_egress_rules, ensure_ascii=False)};\n"
         f"    const APP_DIRECT_RULES = {json.dumps(app_rules, ensure_ascii=False)};\n"
         f"    const CN_DIRECT_RULES = {json.dumps(cn_direct_rules, ensure_ascii=False)};\n"
         f"    const TRUSTED_PROC_NAMES = new Set({json.dumps(trusted_proc_names, ensure_ascii=False)});\n"
@@ -322,7 +325,7 @@ def build_hardening_js_block(
         "      });\n"
         "    }\n"
         "    const existingRules = Array.isArray(out.rules) ? out.rules : [];\n"
-        "    const managedSet = new Set([...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...GLOBAL_QUIC_REJECT, ...APP_DIRECT_RULES]);\n"
+        "    const managedSet = new Set([...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...GLOBAL_QUIC_REJECT, ...STUN_EGRESS_RULES, ...APP_DIRECT_RULES]);\n"
         "    const filteredExisting = existingRules.filter((r) => !managedSet.has(String(r).trim()));\n"
         "    const rewritten = __cesRewriteRules(filteredExisting);\n"
         "    const promotedProcRules = [];\n"
@@ -358,8 +361,8 @@ def build_hardening_js_block(
         "    }\n"
         "    const allDirectProcRules = [...APP_DIRECT_RULES, ...promotedProcRules];\n"
         "    out.rules = allDirectProcRules.length > 0\n"
-        "      ? [...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...allDirectProcRules, ...GLOBAL_QUIC_REJECT, ...remainingRules]\n"
-        "      : [...GLOBAL_QUIC_REJECT, ...PINNED_DOMAINS, ...remainingRules];\n"
+        "      ? [...PINNED_QUIC_REJECT, ...PINNED_DOMAINS, ...allDirectProcRules, ...GLOBAL_QUIC_REJECT, ...STUN_EGRESS_RULES, ...remainingRules]\n"
+        "      : [...GLOBAL_QUIC_REJECT, ...STUN_EGRESS_RULES, ...PINNED_DOMAINS, ...remainingRules];\n"
         "    if (out['sub-rules'] && typeof out['sub-rules'] === 'object') {\n"
         "      for (const k of Object.keys(out['sub-rules'])) {\n"
         "        if (Array.isArray(out['sub-rules'][k])) out['sub-rules'][k] = __cesRewriteRules(out['sub-rules'][k]);\n"

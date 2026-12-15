@@ -463,6 +463,18 @@ def _extract_chromium_geolocation(prefs: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _extract_chromium_webrtc(prefs: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract Chromium WebRTC IP handling policy from Preferences."""
+    wrtc = prefs.get("webrtc") if isinstance(prefs.get("webrtc"), dict) else {}
+    policy = str(wrtc.get("ip_handling_policy") or "").strip()
+    nonproxied_udp = wrtc.get("nonproxied_udp_enabled")
+    disabled = policy == "disable_non_proxied_udp" or nonproxied_udp is False
+    return {
+        "webrtc_policy": policy or "(default)",
+        "webrtc_nonproxied_udp_disabled": disabled,
+    }
+
+
 def inspect_browsers(
     *,
     home: Optional[Path] = None,
@@ -499,6 +511,7 @@ def inspect_browsers(
             accept_lang = str(intl.get("accept_languages") or "")
             selected_lang = str(intl.get("selected_languages") or "")
             geo_info = _extract_chromium_geolocation(prefs)
+            webrtc_info = _extract_chromium_webrtc(prefs)
             chrome_summary["profiles"].append(
                 {
                     "profile": sub.name,
@@ -506,6 +519,7 @@ def inspect_browsers(
                     "selected_languages": selected_lang,
                     "has_zh": ("zh" in accept_lang.lower()) or ("zh" in selected_lang.lower()),
                     **geo_info,
+                    **webrtc_info,
                 }
             )
 
@@ -549,6 +563,7 @@ def inspect_browsers(
                 slot_summary["accept_languages"] = al or "(default)"
                 slot_summary["has_zh"] = ("zh" in al.lower()) or ("zh" in sl.lower())
                 slot_summary.update(_extract_chromium_geolocation(sp))
+                slot_summary.update(_extract_chromium_webrtc(sp))
             except Exception:
                 pass
 
@@ -868,9 +883,11 @@ def run_doctor(
             fw_guard = inspect_windows_firewall_guard()
         else:
             fw_guard = inspect_unix_firewall_guard(platform_name=plat)
+    fw_actively_enforced = False
     if isinstance(fw_guard, dict) and fw_guard.get("available"):
         if plat == "win32":
-            if not fw_guard.get("ipv6_block_active"):
+            v6_ok = bool(fw_guard.get("ipv6_block_active"))
+            if not v6_ok:
                 penalize(
                     "firewall_ipv6_block_inactive",
                     20,
@@ -893,8 +910,10 @@ def run_doctor(
                 extra_notes.append(
                     "Windows Firewall rules verified via non-admin PersistentStore registry; run in Administrator PowerShell for live ActiveStore kernel verification."
                 )
+            fw_actively_enforced = v6_ok and v4_iso_ok
         elif plat == "darwin":
-            if not (fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active")):
+            fw_actively_enforced = bool(fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active"))
+            if not fw_actively_enforced:
                 penalize(
                     "firewall_macos_pf_inactive",
                     20,
@@ -902,7 +921,8 @@ def run_doctor(
                     "Run `sudo bash scripts/macos/pf-guard.sh apply` (then `commit` after verifying Baidu & Claude).",
                 )
         elif plat.startswith("linux"):
-            if not fw_guard.get("nft_ces_guard_active"):
+            fw_actively_enforced = bool(fw_guard.get("nft_ces_guard_active"))
+            if not fw_actively_enforced:
                 penalize(
                     "firewall_linux_nft_inactive",
                     20,
@@ -1030,13 +1050,21 @@ def run_doctor(
                     "webrtc_udp_ip_mismatch_leak",
                     30,
                     "CRITICAL: WebRTC/STUN UDP returned a DIFFERENT public IP than HTTP proxy (real IP leak!).",
-                    "Fix TUN auto-route and firewall non-TUN block rules (or enable --force-webrtc-proxy-policy for non-TUN proxy).",
+                    "Run `ces clash-harden --apply` (pins STUN UDP/3478 & DOMAIN-KEYWORD,stun ABOVE DIRECT rules), enable OS firewall guard, and use `ces browser launch --slot <name>`.",
                 )
             elif probe_res.get("stun_udp_probes") is not None and not probe_res.get("webrtc_udp_matches_proxy"):
-                report["notes"].append(
-                    "WebRTC/STUN UDP probes timed out (normal for TCP-only proxy nodes or UDP-blocked rules; zero real IP leak detected). "
-                    "`ces browser launch` automatically enforces --force-webrtc-ip-handling-policy=disable_non_proxied_udp."
-                )
+                if not skip_firewall and not fw_actively_enforced:
+                    penalize(
+                        "webrtc_stun_unverified_without_firewall",
+                        10,
+                        "All WebRTC/STUN UDP probes timed out while OS firewall kill-switch is inactive; browser WebRTC UDP leaks via physical NICs or domestic DIRECT rules cannot be ruled out.",
+                        "Enable the OS firewall guard (`pf-guard.sh` / `nft-guard.sh` / `replicate-protection.ps1`), run `ces clash-harden --apply`, and open Claude only via `ces browser launch --slot <name>`.",
+                    )
+                else:
+                    report["notes"].append(
+                        "WebRTC/STUN UDP probes timed out (normal for TCP-only proxy nodes or UDP-blocked rules; zero real IP leak detected). "
+                        "`ces browser launch` automatically enforces --force-webrtc-ip-handling-policy=disable_non_proxied_udp."
+                    )
         if probe_res.get("direct_ipv6_probe", {}).get("direct_ipv6_reached"):
             v6_hint = (
                 "Apply `scripts/windows/ipv6-guard.ps1 -Mode apply -RunDir .\\runs\\guard-01`."

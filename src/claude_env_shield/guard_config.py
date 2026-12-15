@@ -77,11 +77,35 @@ RESIDENTIAL_PINNED_DOMAINS: Sequence[str] = (
 QUIC_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
 QUIC_8443_REJECT_RULE = "AND,((NETWORK,UDP),(DST-PORT,8443)),REJECT"
 
-# Known trusted domestic & remote-control process basenames whose existing `PROCESS-NAME,...,DIRECT`
-# rules in user Clash subscriptions are preserved strictly BELOW RESIDENTIAL_PINNED_DOMAINS
+# Standard WebRTC STUN / TURN / STUNS UDP ports pinned ABOVE all website/geo DIRECT rules
+STUN_UDP_PORTS: Sequence[int] = (3478, 3479, 5349, 19302, 19305)
+
+
+def build_stun_egress_rules(residential_group: str) -> List[str]:
+    """Route ALL STUN/TURN UDP ports & stun-keyword domains to residential_group.
+
+    Placed strictly BELOW Layer 3 trusted domestic/remote PROCESS-PATH/PROCESS-NAME
+    rules (so WeChat/QQ/Feishu/DingTalk/UU Remote calls & P2P work natively) and strictly
+    ABOVE Layer 5 website/geo DIRECT rules (GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN /
+    qq.com) so domestic STUN servers (stun.qq.com, stun.miwifi.com) and raw-IP STUN probes
+    NEVER leak through DIRECT (udp:true -> clean residential IP; udp:false -> dropped).
+    """
+    return [
+        f"DOMAIN-KEYWORD,stun,{residential_group}",
+        *[
+            f"AND,((NETWORK,UDP),(DST-PORT,{port})),{residential_group}"
+            for port in STUN_UDP_PORTS
+        ],
+    ]
+
+
+# Known trusted domestic & remote-control process basenames (Windows .exe + macOS/Linux names)
+# whose existing `PROCESS-NAME,...,DIRECT` rules in user Clash subscriptions are preserved
+# strictly BELOW RESIDENTIAL_PINNED_DOMAINS and ABOVE global QUIC/STUN rules
 # (browsers, Claude, shells, and unknown process names are NEVER preserved here).
 TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES = frozenset(
     {
+        # Windows (.exe)
         "gameviewer.exe",
         "gameviewerserver.exe",
         "gameviewerservice.exe",
@@ -124,6 +148,38 @@ TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES = frozenset(
         "ms-teams.exe",
         "teams.exe",
         "telegram.exe",
+        # macOS / Linux extensionless process names
+        "gameviewer",
+        "gameviewerserver",
+        "uuremote",
+        "todesk",
+        "todesk_service",
+        "sunloginclient",
+        "rustdesk",
+        "anydesk",
+        "teamviewer",
+        "parsec",
+        "sunshine",
+        "weixin",
+        "wechat",
+        "wxwork",
+        "wecom",
+        "qq",
+        "tim",
+        "dingtalk",
+        "feishu",
+        "lark",
+        "wemeetapp",
+        "tencentmeeting",
+        "wpsoffice",
+        "baidunetdisk",
+        "adrive",
+        "cloudmusic",
+        "slack",
+        "discord",
+        "zoom",
+        "zoom.us",
+        "telegram",
     }
 )
 
@@ -425,6 +481,7 @@ def harden_clash_config(
         pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
         pinned_quic_rules = build_pinned_domain_quic_reject_rules()
         global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
+        stun_egress_rules = build_stun_egress_rules(residential_group)
 
         explicit_app_rules: List[str] = []
         seen_app_low: set[str] = set()
@@ -439,7 +496,12 @@ def harden_clash_config(
 
         preserved_app_rules: List[str] = []
         remaining_rules: List[str] = []
-        managed_set = set(pinned_quic_rules) | set(pinned_domain_rules) | set(global_quic_rules)
+        managed_set = (
+            set(pinned_quic_rules)
+            | set(pinned_domain_rules)
+            | set(global_quic_rules)
+            | set(stun_egress_rules)
+        )
         for r in hardened_rules:
             r_clean = r.strip()
             if r_clean in managed_set:
@@ -473,10 +535,11 @@ def harden_clash_config(
                 + pinned_domain_rules
                 + all_app_direct_rules
                 + global_quic_rules
+                + stun_egress_rules
                 + remaining_rules
             )
         else:
-            out["rules"] = global_quic_rules + pinned_domain_rules + remaining_rules
+            out["rules"] = global_quic_rules + stun_egress_rules + pinned_domain_rules + remaining_rules
 
     if isinstance(out.get("sub-rules"), dict):
         for sr_name, sr_rules in list(out["sub-rules"].items()):

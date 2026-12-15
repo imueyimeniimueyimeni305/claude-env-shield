@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.3.4）
+# claude-env-shield（中文说明 · v1.3.5）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@
 
 ---
 
-## `v1.3.4` 全景能力矩阵
+## `v1.3.5` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -24,8 +24,8 @@
 | **3. 全渠道深度卸载与浏览器 SQLite 精准清理** | 覆盖 Native/npm/bun/winget/Windows MSIX Appx（`Claude_*`）/brew（`claude`+`claude-code`）；支持 `CLAUDE_CONFIG_DIR` 与 `node`/`bun` 包装进程识别；IDE 扩展 + `globalStorage` + VS Code/Cursor/Windsurf `state.vscdb` 外科级密钥擦除；Chromium 115+ `WebStorage` 桶、HSTS/Local Storage/Service Worker（`--purge-deep-browser-caches`）、Stripe/Cloudflare 反欺诈域（`--include-antifraud-domains`）、Firefox/Chrome/Edge/Brave/Vivaldi/Opera/Arc/`~/.ces-browser-profiles`；Win32 `CredEnumerateW` + macOS Keychain + Linux `secret-tool` | `ces uninstall --apply`、`ces browser clean-cookies --include-antifraud-domains --apply`、`ces browser delete-slot <槽位> --apply` |
 | **4. 物理定位关闭 + Claude 目录隔离 + 备份清理** | 默认纯只读审计；**自动检查并支持一键关闭系统物理定位服务**（Windows 注册表 + `lfsvc` 服务、macOS `locationd`、Linux `geoclue`），防止 Wi-Fi BSSID 定位泄露；隔离浏览器槽位默认写入 `geolocation=2`（全局拒绝网页定位）并清理 Claude 历史定位授权；**自动在 `~/.claude/settings.json` 写入 `permissions.deny` 隔离规则**，禁止 Claude Code 读取微信/QQ/钉钉/飞书/网盘数据、宿主浏览器配置、`.ssh`/`.aws` 与 `.ces-backups`；`~/.claude.json` 字段级擦除、**SHA-256 备份 + 回收站**一键还原 | `ces privacy audit`、`ces privacy apply`、`ces privacy isolate-dirs --apply`、`ces privacy disable-location --apply`、`ces clean --apply`、`ces restore` |
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
-| **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台的修复命令；Clash 启动配置 / 合成配置 / 在线内核三方漂移对比；纯 Python RFC 5389 STUN UDP 与 HTTP 代理（或透明 VPN 直连）出口 SHA-256 哈希一致性验证；脱敏 ASN 与归属地区/时区比对；语义级 Anthropic 边缘探测（精准区分真 `api.anthropic.com` 403/451、地区封禁与 WAF 1020 硬拒绝 vs Python 无头探针触发的 `claude.ai` 常规 `cf-mitigated: challenge`，消除干净住宅 IP 误扣 25 分假红）；**401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
-| **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写脚本与 YAML，强制切换 `tun.stack: mixed`（消除 `gvisor` 吞吐卡顿）；最顶层锁死 Claude / Anthropic / Stripe / Cloudflare / STUN 走静态住宅出口 + 专用 `127.0.0.1:7898` 监听，**并在检测到本地 `geosite.dat` / `geoip.dat`（或 `Country.mmdb` / `geoip.metadb`）时自动在 `MATCH` 前幂等补齐缺失的 `GEOSITE,cn,DIRECT`、`DOMAIN-SUFFIX,cn,DIRECT`、`GEOIP,CN,DIRECT`**（支持 `--no-cn-direct` 关闭），同时原生保留运行中远程控制 `PROCESS-PATH` 直连，让国内网站、百度网盘全子进程、微信、QQ、UU远程天然直连，DNS 全程走海外加密 DoH 零泄露；实时检测冲突游戏加速器与国产/内置浏览器 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
+| **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台修复命令；Clash 三方漂移对比（新增 **STUN 与直连规则顺序防泄露审计**）；并发 RFC 5389 STUN UDP 探针同时覆盖**海外节点（`stun.cloudflare.com`、`stun.l.google.com`）与国内 STUN 泄露金丝雀（`stun.qq.com`、`stun.miwifi.com`）**（杜绝 `udp: false` 节点漏测国内直连 WebRTC 泄露；防火墙未启用且 STUN 全部超时时不再 0 扣分）；脱敏 ASN/时区比对、语义级 Anthropic 边缘探测与 **401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
+| **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed`；顶层锁死 Claude / Anthropic / Stripe / Cloudflare 走住宅出口，并在 **Layer 3 受信任 Windows/macOS/Linux 国内软件与远控进程（微信、QQ、飞书、钉钉、UU远程等）之后、Layer 5 所有网站/Geo `DIRECT` 规则之前，统一锁死 `DOMAIN-KEYWORD,stun` 与标准 STUN/TURN 端口（`UDP 3478/3479/5349/19302/19305`）走住宅组**（`udp: true` 返回住宅 IP，`udp: false` 直接丢弃不走 `DIRECT`，且不影响国内软件语音视频）；检测到本地 `geosite.dat`/`geoip.dat` 自动在 `MATCH` 前幂等补齐国内分流规则（支持 `--no-cn-direct` 关闭），DNS 全程走海外 DoH 零泄露 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
 | **8. 三端统一精准断网锁 + 本地 Web 控制台** | **一套统一标准覆盖 Windows / macOS / Linux**：Windows（`replicate-protection.ps1`）保持 `DefaultOutboundAction = Allow`，仅对 Claude/浏览器/Node/IDE 下发物理网卡 IPv4 `Block` + 全局 IPv6 阻断；**macOS `pf-guard.sh` 与 Linux `nft-guard.sh`（`v1.3.4`）**仅放行特权代理内核系统用户（`user root` / `meta skuid` 或 `--routing-mark`，校验 ≠ 桌面登录用户）的物理网卡 IPv4 出站，让 **Clash 全部国内直连规则（百度、淘宝、腾讯、微信、QQ、飞书、钉钉）与动态订阅节点 100% 满速可用**，同时保持公网 IPv6、物理网卡本地 DNS 53/853 与所有桌面进程（浏览器/Claude/Node/IDE）断 TUN 即 100% 阻断防泄露；仅监听 `127.0.0.1` 的暗色 Web 面板与 AI Agent Skill | `scripts/windows/replicate-protection.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
 
 ---
