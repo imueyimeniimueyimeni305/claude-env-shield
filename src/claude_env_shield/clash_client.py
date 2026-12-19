@@ -251,7 +251,7 @@ def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
     if plat == "win32":
         try:
             proc = subprocess.run(
-                ["route", "print", "198.18.0.0"],
+                ["route", "print", "-4"],
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -259,15 +259,31 @@ def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
             )
             if proc.returncode != 0:
                 return {"checked": False, "platform": plat, "reason": "route_print_failed"}
-            has_fake_ip = any(
-                "198.18.0.0" in ln and ("255.254.0.0" in ln or "255.255.0.0" in ln)
-                for ln in proc.stdout.splitlines()
-            )
+            has_fake_ip = False
+            has_split_or_default_tun = False
+            for ln in proc.stdout.splitlines():
+                toks = ln.split()
+                if len(toks) < 4:
+                    continue
+                dest, mask, gw, iface = toks[0], toks[1], toks[2], toks[3]
+                if dest == "198.18.0.0" and mask in ("255.254.0.0", "255.255.0.0"):
+                    has_fake_ip = True
+                if (
+                    (dest == "0.0.0.0" and mask in ("0.0.0.0", "128.0.0.0"))
+                    or (dest == "128.0.0.0" and mask == "128.0.0.0")
+                ) and (
+                    iface.startswith("198.18.")
+                    or iface.startswith("198.19.")
+                    or gw.startswith("198.18.")
+                    or gw.startswith("198.19.")
+                ):
+                    has_split_or_default_tun = True
             return {
                 "checked": True,
                 "platform": plat,
-                "kernel_tun_route_active": has_fake_ip,
+                "kernel_tun_route_active": bool(has_fake_ip or has_split_or_default_tun),
                 "fake_ip_route_active": has_fake_ip,
+                "default_split_route_active": has_split_or_default_tun,
             }
         except Exception as exc:
             return {"checked": False, "platform": plat, "reason": type(exc).__name__}

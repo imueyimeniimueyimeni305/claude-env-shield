@@ -153,10 +153,60 @@ COUNTRY_TO_DEFAULT_LANG: Dict[str, str] = {
 }
 
 
+# Windows GeoID values (Set-WinHomeLocation) for safe Plan-A regional alignment
+COUNTRY_TO_WIN_GEOID: Dict[str, int] = {
+    "US": 244,
+    "GB": 242,
+    "UK": 242,
+    "CA": 39,
+    "AU": 12,
+    "NZ": 183,
+    "IE": 68,
+    "SG": 215,
+    "JP": 122,
+    "KR": 134,
+    "DE": 94,
+    "AT": 14,
+    "CH": 223,
+    "FR": 84,
+    "NL": 176,
+    "ES": 217,
+    "IT": 118,
+    "SE": 221,
+    "NO": 177,
+    "DK": 61,
+    "FI": 77,
+    "PL": 191,
+    "PT": 193,
+    "BR": 32,
+    "MX": 166,
+    "TW": 237,
+    "IN": 113,
+    "TH": 227,
+    "MY": 167,
+    "PH": 201,
+    "AE": 224,
+}
+
+
 def recommended_lang_for_country(country_code: Optional[str], default: str = "en-US") -> str:
     """Return a region-aligned BCP-47 language tag for an exit IP ISO-3166 country code."""
     cc = str(country_code or "").strip().upper()
     return COUNTRY_TO_DEFAULT_LANG.get(cc, default)
+
+
+def resolve_windows_geoid(lang_or_country: str) -> Optional[int]:
+    """Resolve a Windows GeoID from an ISO-3166 country code or BCP-47 tag (e.g. en-US -> 244)."""
+    raw = str(lang_or_country or "").strip()
+    if not raw:
+        return None
+    up = raw.upper()
+    if up in COUNTRY_TO_WIN_GEOID:
+        return COUNTRY_TO_WIN_GEOID[up]
+    if "-" in raw:
+        cc = raw.rsplit("-", 1)[-1].upper()
+        return COUNTRY_TO_WIN_GEOID.get(cc)
+    return None
 
 
 def resolve_windows_timezone_id(tz_input: str) -> str:
@@ -293,6 +343,105 @@ def align_os_timezone(
         "before_timezone": current_unix,
         "after_timezone": after,
         "aligned": aligned_ok,
+    }
+
+
+def align_os_locale(
+    target_lang: str,
+    *,
+    country_code: Optional[str] = None,
+    apply: bool = False,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Safe Plan-A OS regional format & home location alignment (NEVER mutates Windows SystemLocale).
+
+    Aligns Windows Culture (Set-Culture) and HomeLocation (Set-WinHomeLocation) without changing
+    SystemLocale (non-Unicode code page), so legacy domestic apps never garble and no reboot is required.
+    """
+    plat = platform_name or sys.platform
+    clean_lang = str(target_lang or "en-US").strip()
+    if not clean_lang or any(ch in clean_lang for ch in " ;&|\"'`$<>"):
+        raise ValueError(f"Invalid BCP-47 language tag: {target_lang!r}")
+
+    if plat == "win32":
+        geoid = resolve_windows_geoid(country_code or clean_lang)
+        ps_cmds = [f"Set-Culture -CultureInfo '{clean_lang}'"]
+        if geoid is not None:
+            ps_cmds.append(f"Set-WinHomeLocation -GeoId {geoid}")
+        # Prepend target_lang to user language list while preserving existing IME/keyboards
+        ps_cmds.append(
+            f"$list = Get-WinUserLanguageList; "
+            f"$filtered = @($list | Where-Object {{ $_.LanguageTag -ne '{clean_lang}' }}); "
+            f"$newList = New-WinUserLanguageList '{clean_lang}'; "
+            f"foreach ($item in $filtered) {{ $newList.Add($item) }}; "
+            f"Set-WinUserLanguageList $newList -Force"
+        )
+        script = "; ".join(ps_cmds)
+        if not apply:
+            return {
+                "platform": "win32",
+                "mode": "dry-run",
+                "plan": "safe-plan-a (Culture + HomeLocation + Preferred Language top; preserves SystemLocale & IME)",
+                "target_lang": clean_lang,
+                "target_geoid": geoid,
+                "mutates_system_locale": False,
+                "command": script,
+            }
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Safe locale alignment failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        verify = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$c=(Get-Culture).Name; $g=(Get-WinHomeLocation).GeoId; Write-Output \"$c|$g\"",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        parts = verify.stdout.strip().split("|") if verify.returncode == 0 else ["", ""]
+        after_culture = parts[0] if len(parts) > 0 else ""
+        after_geoid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        return {
+            "platform": "win32",
+            "mode": "apply",
+            "plan": "safe-plan-a",
+            "target_lang": clean_lang,
+            "target_geoid": geoid,
+            "after_culture": after_culture,
+            "after_geoid": after_geoid,
+            "mutates_system_locale": False,
+            "aligned": after_culture.lower() == clean_lang.lower() and (geoid is None or after_geoid == geoid),
+        }
+
+    if plat == "darwin":
+        mac_locale = clean_lang.replace("-", "_")
+        cmd = f"defaults write NSGlobalDomain AppleLocale -string '{mac_locale}' && defaults write NSGlobalDomain AppleLanguages -array '{clean_lang}'"
+        return {
+            "platform": "darwin",
+            "mode": "guided",
+            "target_lang": clean_lang,
+            "mutates_system_locale": False,
+            "command": cmd,
+            "note": "Run in Terminal and restart browsers/apps (or prefer `ces browser launch --slot <name>` / CC Cage).",
+        }
+
+    linux_locale = f"{clean_lang.replace('-', '_')}.UTF-8"
+    return {
+        "platform": plat,
+        "mode": "guided",
+        "target_lang": clean_lang,
+        "mutates_system_locale": False,
+        "command": f"sudo localectl set-locale LANG={linux_locale}",
+        "note": "Ensure the locale is generated (`locale -a`) before applying, or launch isolated browser slots.",
     }
 
 

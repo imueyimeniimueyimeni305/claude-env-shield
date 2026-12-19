@@ -497,6 +497,15 @@ foreach ($ex in $effectiveExtraExes) { $finalInitArgs += @('--app-direct-extra-e
 
 Write-Host '[CES] Running final 0-100 health check ...' -ForegroundColor Green
 & $PythonExe -m claude_env_shield doctor --clash-dir $ClashDir --residential-group $ResidentialGroup --listener-port $effectiveListenerPort --run-probes --proxy-url $ProxyUrl
+
+$manualOut = Join-Path $RunDir 'Claude-Env-Shield-Manual.html'
+try {
+    & $PythonExe -m claude_env_shield manual --output $manualOut --run-dir $RunDir | Out-Null
+    if (Test-Path -LiteralPath $manualOut) {
+        Write-Host ('[CES] Offline interactive HTML handbook generated: ' + $manualOut) -ForegroundColor Cyan
+    }
+} catch { }
+
 Write-Host ('[CES] Unified protection setup complete. Artifacts & backups saved in: ' + $RunDir) -ForegroundColor Green
 if (-not $SkipFirewall) {
     Write-Host '[CES] Full rollback commands (run as Administrator if you ever need to revert):' -ForegroundColor Yellow

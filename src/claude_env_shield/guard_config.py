@@ -19,7 +19,7 @@ from pathlib import Path
 import socket
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
-from .app_direct import is_forbidden_app_direct_binary
+from .app_direct import FORBIDDEN_APP_DIRECT_BINARIES, is_forbidden_app_direct_binary
 from .cidr import compute_physical_block_prefixes
 
 
@@ -164,6 +164,29 @@ TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES = frozenset(
         "ms-teams.exe",
         "teams.exe",
         "telegram.exe",
+        "doubao.exe",
+        "xunlei.exe",
+        "thunder.exe",
+        "quarkclouddrive.exe",
+        "alidrive.exe",
+        "qqmusic.exe",
+        "kugou.exe",
+        "qqlive.exe",
+        "bilibili.exe",
+        "iqiyi.exe",
+        "youku.exe",
+        "wpscloudsvr.exe",
+        "wpscenter.exe",
+        "et.exe",
+        "wpp.exe",
+        "wpspdf.exe",
+        "dingtalkmain.exe",
+        "feishuhelper.exe",
+        "todesk_desktop.exe",
+        "sunloginservice.exe",
+        "gameviewerupdater.exe",
+        "cage.exe",
+        "qemu-system-x86_64.exe",
         # macOS / Linux extensionless process names
         "gameviewer",
         "gameviewerserver",
@@ -196,8 +219,85 @@ TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES = frozenset(
         "zoom",
         "zoom.us",
         "telegram",
+        "doubao",
+        "cage",
     }
 )
+
+
+# Sensitive AI, anti-fraud, OAuth, STUN, and IP-check domains/keywords that MUST NEVER
+# be preserved as DIRECT even when `preserve_custom_domestic_direct=True`.
+SENSITIVE_NON_DIRECT_DOMAINS: Sequence[str] = tuple(
+    sorted(
+        set(RESIDENTIAL_PINNED_DOMAINS)
+        | {
+            "cloudflare.com",
+            "ipinfo.io",
+            "ip.sb",
+            "geojs.io",
+            "amazonaws.com",
+            "akamai.com",
+            "openai.com",
+            "chatgpt.com",
+        }
+    )
+)
+
+SENSITIVE_NON_DIRECT_KEYWORDS: Sequence[str] = (
+    "claude",
+    "anthropic",
+    "stun",
+    "turn",
+    "stripe",
+    "cloudflare",
+    "hcaptcha",
+    "recaptcha",
+    "arkoselabs",
+    "funcaptcha",
+    "ipify",
+    "ipwho",
+    "ipapi",
+    "ifconfig",
+    "icanhazip",
+    "browserleaks",
+    "ipinfo",
+    "geojs",
+)
+
+
+def is_sensitive_non_direct_domain_rule(rule_type: str, payload: str) -> bool:
+    """Return True if a DOMAIN/RULE-SET payload overlaps Claude, anti-fraud, STUN, or IP-check targets."""
+    kind = str(rule_type or "").strip().upper()
+    val = str(payload or "").strip().lower().lstrip(".")
+    if not val or val in ("*", "+", "all"):
+        return True
+    if kind in ("DOMAIN", "DOMAIN-SUFFIX"):
+        for dom in SENSITIVE_NON_DIRECT_DOMAINS:
+            d = dom.lower()
+            if val == d or val.endswith("." + d) or d.endswith("." + val):
+                return True
+        if "stun" in val:
+            return True
+        return False
+    if kind == "DOMAIN-KEYWORD":
+        return any(kw in val or val in kw for kw in SENSITIVE_NON_DIRECT_KEYWORDS)
+    if kind == "RULE-SET":
+        bad_rs = ("proxy", "gfw", "global", "ai", "claude", "anthropic", "openai", "google", "foreign", "reject", "ad")
+        if any(b in val for b in bad_rs):
+            return True
+        return False
+    return True
+
+
+def _is_preservable_custom_domain_direct_rule(parts: Sequence[str]) -> bool:
+    """Return True for safe custom user website/domestic DIRECT rules (strictly below Layer 1-4)."""
+    if len(parts) < 3:
+        return False
+    kind = parts[0].strip().upper()
+    if kind not in ("DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "RULE-SET"):
+        return False
+    payload = parts[1].strip()
+    return not is_sensitive_non_direct_domain_rule(kind, payload)
 
 
 def is_trusted_domestic_remote_process_name(name: str) -> bool:
@@ -362,6 +462,7 @@ def harden_clash_config(
     app_direct_paths: Sequence[str] = (),
     enable_auto_route: bool = True,
     preserve_process_direct_rules: bool = True,
+    preserve_custom_domestic_direct: bool = False,
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
     listener_port: Optional[int] = 7898,
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
@@ -466,15 +567,23 @@ def harden_clash_config(
             target_idx = _rule_action_index(parts)
             if target_idx is not None and upper_parts[target_idx] in ("DIRECT", "COMPATIBLE"):
                 is_local = _is_lan_rule(parts)
-                is_cn_domestic = _is_cn_domestic_rule(parts)
-                # Preserve pinned non-forbidden PROCESS-PATH AND known domestic/remote PROCESS-NAME
-                # (NEVER browsers, Claude, shells, or arbitrary unknown process names!)
+                is_cn_domestic = _is_cn_domestic_rule(parts) or (
+                    preserve_custom_domestic_direct and _is_preservable_custom_domain_direct_rule(parts)
+                )
+                # Preserve pinned non-forbidden PROCESS-PATH AND domestic/remote PROCESS-NAME
+                # (NEVER browsers, Claude, AI IDEs, shells, or generic runtimes!)
                 is_scoped_proc = (
                     preserve_process_direct_rules
                     and len(parts) >= 3
                     and (
                         (upper_parts[0] == "PROCESS-PATH" and not is_forbidden_app_direct_binary(parts[1]))
-                        or (upper_parts[0] == "PROCESS-NAME" and is_trusted_domestic_remote_process_name(parts[1]))
+                        or (
+                            upper_parts[0] == "PROCESS-NAME"
+                            and (
+                                (preserve_custom_domestic_direct and not is_forbidden_app_direct_binary(parts[1]))
+                                or is_trusted_domestic_remote_process_name(parts[1])
+                            )
+                        )
                     )
                 )
                 if not is_local and not is_cn_domestic and not is_scoped_proc:
@@ -529,7 +638,13 @@ def harden_clash_config(
                 and parts[-1].upper() == "DIRECT"
                 and (
                     (parts[0].upper() == "PROCESS-PATH" and not is_forbidden_app_direct_binary(parts[1]))
-                    or (parts[0].upper() == "PROCESS-NAME" and is_trusted_domestic_remote_process_name(parts[1]))
+                    or (
+                        parts[0].upper() == "PROCESS-NAME"
+                        and (
+                            (preserve_custom_domestic_direct and not is_forbidden_app_direct_binary(parts[1]))
+                            or is_trusted_domestic_remote_process_name(parts[1])
+                        )
+                    )
                 )
             ):
                 if r_clean.lower() not in seen_app_low:
@@ -883,9 +998,10 @@ def build_js_override_wrapper(
     upstream_group: str = "Upstream-Relay",
     management_ips: Iterable[str] = (),
     enable_auto_route: bool = True,
+    preserve_custom_domestic_direct: bool = False,
     marker: str = "// CES_FAIL_CLOSED_GUARD_V1",
 ) -> str:
-    """Generate an idempotent fail-closed Clash Verge JS wrapper unified with clash_patcher v0.8.0."""
+    """Generate an idempotent fail-closed Clash Verge JS wrapper unified with clash_patcher v1.4.0."""
     from .clash_patcher import build_hardening_js_block
 
     block = build_hardening_js_block(
@@ -893,6 +1009,7 @@ def build_js_override_wrapper(
         upstream_group=upstream_group,
         management_ips=management_ips,
         enable_auto_route=enable_auto_route,
+        preserve_custom_domestic_direct=preserve_custom_domestic_direct,
     )
     if marker and marker not in block:
         return f"\n{marker}\n" + block.lstrip("\n")

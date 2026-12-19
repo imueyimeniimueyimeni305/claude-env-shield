@@ -69,6 +69,7 @@ DASHBOARD_HTML = """<!doctype html>
   <div>
     <button onclick="loadAll()">Refresh All</button>
     <button onclick="runProbes()">Run Live Network Probes</button>
+    <button onclick="downloadManual()">Export Offline Manual (HTML)</button>
   </div>
 </header>
 <main>
@@ -253,6 +254,9 @@ async function loadUninstallRadar() {
     document.getElementById('uninstBox').innerHTML = '<div class="pill bad">Error: ' + esc(e.message) + '</div>';
   }
 }
+async function downloadManual() {
+  window.location.href = '/api/manual?lang=zh';
+}
 async function loadAll() {
   await Promise.allSettled([loadDoctor(), loadAudit(), loadSessions(), loadSlots(), loadUninstallRadar()]);
 }
@@ -304,6 +308,28 @@ def build_dashboard_handler(
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+                return
+            if parsed.path == "/api/manual":
+                from .manual_gen import generate_manual_html
+
+                qs = urllib.parse.parse_qs(parsed.query)
+                lang = (qs.get("lang") or ["zh"])[0].strip().lower()
+                if lang not in ("zh", "en"):
+                    lang = "zh"
+                portable = (qs.get("portable") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                html_doc = generate_manual_html(lang=lang, home=home, portable=portable).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="Claude-Env-Shield-Manual.html"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(html_doc)))
+                self.end_headers()
+                self.wfile.write(html_doc)
+                return
+            if parsed.path == "/api/cage":
+                from .cage_bridge import detect_cage
+
+                self._send_json(detect_cage(home=home))
                 return
             if parsed.path == "/api/config":
                 from .user_config import resolve_runtime_context

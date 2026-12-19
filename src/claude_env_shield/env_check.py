@@ -549,6 +549,44 @@ def inspect_browsers(
                 }
             )
 
+    edge_summary: Dict[str, Any] = {"found": False, "app_locale": None, "profiles": []}
+    for root in paths.get("edge_roots") or []:
+        if not root.is_dir():
+            continue
+        edge_summary["found"] = True
+        local_state = root / "Local State"
+        if local_state.is_file():
+            try:
+                ls = json.loads(local_state.read_text(encoding="utf-8-sig"))
+                edge_summary["app_locale"] = (ls.get("intl") or {}).get("app_locale")
+            except Exception:
+                pass
+        for sub in sorted(root.iterdir()):
+            if not sub.is_dir() or (sub.name != "Default" and not sub.name.startswith("Profile ")):
+                continue
+            pref_file = sub / "Preferences"
+            if not pref_file.is_file():
+                continue
+            try:
+                prefs = json.loads(pref_file.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            intl = prefs.get("intl") or {}
+            accept_lang = str(intl.get("accept_languages") or "")
+            selected_lang = str(intl.get("selected_languages") or "")
+            geo_info = _extract_chromium_geolocation(prefs)
+            webrtc_info = _extract_chromium_webrtc(prefs)
+            edge_summary["profiles"].append(
+                {
+                    "profile": sub.name,
+                    "accept_languages": accept_lang or "(default)",
+                    "selected_languages": selected_lang,
+                    "has_zh": ("zh" in accept_lang.lower()) or ("zh" in selected_lang.lower()),
+                    **geo_info,
+                    **webrtc_info,
+                }
+            )
+
     slot_summary: Optional[Dict[str, Any]] = None
     if target_browser_slot:
         slot_dir = default_browser_profiles_dir(home) / target_browser_slot.strip()
@@ -567,7 +605,7 @@ def inspect_browsers(
             except Exception:
                 pass
 
-    return {"chrome": chrome_summary, "firefox": firefox_summary, "target_slot": slot_summary}
+    return {"chrome": chrome_summary, "edge": edge_summary, "firefox": firefox_summary, "target_slot": slot_summary}
 
 
 def compute_health_score(deductions: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -615,6 +653,8 @@ def run_doctor(
     location_override: Optional[Dict[str, Any]] = None,
     domestic_audit_override: Optional[Dict[str, Any]] = None,
     conflict_override: Optional[Dict[str, Any]] = None,
+    isolation_mode: str = "host",
+    cage_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run a full read-only environment health, alignment, and 0-100 scoring check.
 
@@ -623,8 +663,145 @@ def run_doctor(
     """
     from .discovery import discover_proxy_installation, infer_clash_topology
     from .clash_client import load_yaml_file
+    from .cage_bridge import audit_cage_host_coexistence, detect_cage, inspect_cage_live
 
     plat = platform_name or sys.platform
+    eff_isolation = (isolation_mode or "host").strip().lower()
+    if eff_isolation == "auto":
+        c_det = dict(cage_override) if cage_override is not None else detect_cage(home=home, platform_name=plat)
+        eff_isolation = "cage" if c_det.get("installed") and c_det.get("config_exists") else "host"
+
+    if eff_isolation == "cage":
+        cage_live = (
+            dict(cage_override)
+            if cage_override is not None
+            else inspect_cage_live(home=home, platform_name=plat)
+        )
+        findings_c: List[str] = []
+        deductions_c: List[Dict[str, Any]] = []
+        notes_c: List[str] = [
+            "Running in Claude Cage VM isolation mode: host locale, host timezone, host daily browser profiles, "
+            "and host Clash/firewall are NOT penalized because Claude runs inside the isolated Debian 13 VM."
+        ]
+
+        def _pen_c(code: str, points: int, summary: str, fix_hint: str) -> None:
+            findings_c.append(code)
+            deductions_c.append({"code": code, "points": points, "summary": summary, "fix_hint": fix_hint})
+
+        if not cage_live.get("installed"):
+            _pen_c(
+                "cage_not_installed",
+                50,
+                "Claude Cage CLI was not detected on this machine.",
+                "Run `ces cage install-plan` to install the official verified Claude Cage release.",
+            )
+        else:
+            if not cage_live.get("service_reachable"):
+                _pen_c(
+                    "cage_service_unreachable",
+                    30,
+                    "Claude Cage background service is not reachable via `cage agent call status`.",
+                    "Start Claude Cage (`cage start` or open the Cage desktop app).",
+                )
+            elif cage_live.get("account_locked"):
+                _pen_c(
+                    "cage_account_locked",
+                    15,
+                    "Claude Cage account is locked; live network and egress state could not be verified.",
+                    "Unlock Claude Cage in the desktop window and re-run `ces doctor --mode cage`.",
+                )
+            else:
+                if not cage_live.get("vm_running") or not cage_live.get("ready"):
+                    _pen_c(
+                        "cage_vm_not_ready",
+                        25,
+                        "Claude Cage Debian 13 VM environment is not running or not ready.",
+                        "Run `cage start` or start the environment in Claude Cage.",
+                    )
+                if not cage_live.get("network_open"):
+                    _pen_c(
+                        "cage_network_closed",
+                        25,
+                        "Claude Cage network gate is closed (fail-closed offline or checks pending).",
+                        "Verify your upstream/residential proxy chain inside Cage and run `cage agent call network.check --wait 5m`.",
+                    )
+                cc_c = str(cage_live.get("egress_country") or "").strip().upper()
+                if cc_c in UNSUPPORTED_COUNTRY_CODES:
+                    _pen_c(
+                        "cage_egress_unsupported_country",
+                        35,
+                        f"Claude Cage exit IP geolocates to unsupported region '{cc_c}'.",
+                        "Switch to a clean residential exit node in a supported region inside Claude Cage.",
+                    )
+
+        # Cross-boundary checks: ban-ledger collision, sensitive shared host dirs, host TUN conflict, host residues
+        from .ban_ledger import load_ban_ledger
+
+        ledger_c = load_ban_ledger(ledger_path, home=home)
+        disc_c = discover_proxy_installation(home=home, platform_name=plat, clash_dir=clash_dir)
+        clash_tun_on = False
+        if disc_c.get("runtime_yaml") and Path(disc_c["runtime_yaml"]).is_file():
+            try:
+                rt_c = load_yaml_file(Path(disc_c["runtime_yaml"]))
+                clash_tun_on = bool((rt_c.get("tun") or {}).get("enable"))
+            except Exception:
+                pass
+        coex = audit_cage_host_coexistence(
+            cage_live=cage_live,
+            clash_tun_enabled=clash_tun_on,
+            platform_name=plat,
+            ban_ledger_data=ledger_c,
+        )
+        for blk in coex.get("blockers") or []:
+            if "banned_ledger" in blk:
+                _pen_c(
+                    "cage_egress_ip_matches_banned_ledger",
+                    40,
+                    "Claude Cage current egress IP hash collides with a previously banned IP in ~/.ces-state/ban-ledger.json.",
+                    "Switch to a fresh residential IP node in a different /24 subnet inside Claude Cage.",
+                )
+            elif "sensitive_host_dirs" in blk:
+                _pen_c(
+                    "cage_sensitive_host_dirs_shared",
+                    20,
+                    blk,
+                    "Remove ~/.ssh, ~/.aws, ~/.claude, ~/.ces-backups, or host browser folders from Cage shared projects.",
+                )
+        for warn_msg in list(coex.get("warnings") or []) + list(cage_live.get("warnings") or []):
+            if warn_msg not in notes_c:
+                notes_c.append(warn_msg)
+
+        host_res_count = 0
+        if check_residues:
+            aud_c = audit_environment(
+                scopes=["identity", "telemetry", "sessions"],
+                home=home,
+                platform_name=plat,
+                check_processes=home is None,
+            )
+            actionable_c = [f for f in aud_c.findings if f.action != "manual-review"]
+            host_res_count = len(actionable_c)
+            if host_res_count > 0:
+                _pen_c(
+                    "host_claude_residue_remaining_with_cage",
+                    10,
+                    f"{host_res_count} residual host-side Claude file(s) still exist outside Cage.",
+                    "Clean host residues with `ces clean --scopes identity,telemetry,sessions --apply` (never touches ~/.claude-cage).",
+                )
+
+        cage_report: Dict[str, Any] = {
+            "isolation_mode": "cage",
+            "proxy_mode": "cage-vm",
+            "cage": cage_live,
+            "coexistence": coex,
+            "host_residue_count": host_res_count,
+            "findings": findings_c,
+            "notes": notes_c,
+            "health": compute_health_score(deductions_c),
+            "overall_ok": len(findings_c) == 0,
+        }
+        return redact_structure(cage_report)
+
     os_info = inspect_os_locale_and_timezone(platform_name=plat)
     browsers = inspect_browsers(home=home, platform_name=plat, target_browser_slot=target_browser_slot)
     privacy = audit_privacy_flags(home=home)
@@ -747,14 +924,29 @@ def run_doctor(
             )
 
     zh_chrome = [p["profile"] for p in browsers["chrome"]["profiles"] if p.get("has_zh")]
-    if zh_chrome and (not eff_lang or not eff_lang.lower().startswith("zh")):
-        penalize(
-            "chrome_profiles_with_zh_language",
-            6,
-            f"{len(zh_chrome)} Chrome profile(s) include Chinese in Accept-Language.",
-            "Align browser languages or launch an isolated slot with `ces browser launch --slot <name>`.",
-        )
+    zh_edge = [p["profile"] for p in (browsers.get("edge") or {}).get("profiles", []) if p.get("has_zh")]
     tslot = browsers.get("target_slot")
+    clean_isolated_slot = isinstance(tslot, dict) and bool(tslot.get("exists")) and not tslot.get("has_zh")
+    early_notes: List[str] = []
+
+    if zh_chrome and (not eff_lang or not eff_lang.lower().startswith("zh")):
+        if clean_isolated_slot:
+            early_notes.append(
+                f"Host daily Chrome profile(s) ({', '.join(zh_chrome)}) include Chinese Accept-Language, "
+                f"but isolated slot '{tslot.get('slot')}' is clean — zero score penalty."
+            )
+        else:
+            penalize(
+                "chrome_profiles_with_zh_language",
+                6,
+                f"{len(zh_chrome)} Chrome profile(s) include Chinese in Accept-Language ({', '.join(zh_chrome)}).",
+                "Run `ces browser align-lang --lang en-US --apply` or launch an isolated slot with `ces browser launch --slot <name>`.",
+            )
+    if zh_edge and (not eff_lang or not eff_lang.lower().startswith("zh")):
+        early_notes.append(
+            f"Host Edge profile(s) ({', '.join(zh_edge)}) include Chinese Accept-Language; "
+            "align with `ces browser align-lang --browser edge --lang en-US --apply` if you use Edge for Claude."
+        )
     if isinstance(tslot, dict) and tslot.get("has_zh") and (not eff_lang or not eff_lang.lower().startswith("zh")):
         target_lang_hint = eff_lang or "en-US"
         penalize(
@@ -849,7 +1041,7 @@ def run_doctor(
 
     # Option B: Conflicting network accelerators (HARD penalty) & domestic/embedded browsers (0-pt note)
     conflict_audit: Optional[Dict[str, Any]] = None
-    extra_notes: List[str] = []
+    extra_notes: List[str] = list(early_notes)
     if conflict_override is not None:
         conflict_audit = dict(conflict_override)
     elif home is None and plat == "win32":

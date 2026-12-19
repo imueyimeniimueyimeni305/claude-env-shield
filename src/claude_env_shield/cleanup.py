@@ -194,6 +194,7 @@ def platform_paths(home: Optional[Path] = None, platform_name: Optional[str] = N
             *ccsw_pkgs,
         ]
         chrome_roots = [localappdata / "Google" / "Chrome" / "User Data"]
+        edge_roots = [localappdata / "Microsoft" / "Edge" / "User Data"]
         firefox_roots = [appdata / "Mozilla" / "Firefox" / "Profiles"]
     elif plat == "darwin":
         app_support = home / "Library" / "Application Support"
@@ -228,6 +229,7 @@ def platform_paths(home: Optional[Path] = None, platform_name: Optional[str] = N
         ]
         third_party_dirs = [home / ".cc-switch", home / ".claude-code-router", app_support / "cc-switch"]
         chrome_roots = [app_support / "Google" / "Chrome"]
+        edge_roots = [app_support / "Microsoft Edge"]
         firefox_roots = [app_support / "Firefox" / "Profiles"]
     else:
         xdg_cfg = home / ".config" if explicit_home else Path(os.environ.get("XDG_CONFIG_HOME", str(home / ".config")))
@@ -258,6 +260,7 @@ def platform_paths(home: Optional[Path] = None, platform_name: Optional[str] = N
         ]
         third_party_dirs = [home / ".cc-switch", home / ".claude-code-router", xdg_cfg / "cc-switch"]
         chrome_roots = [xdg_cfg / "google-chrome", xdg_cfg / "chromium"]
+        edge_roots = [xdg_cfg / "microsoft-edge"]
         firefox_roots = [
             home / ".mozilla" / "firefox",
             home / "snap" / "firefox" / "common" / ".mozilla" / "firefox",
@@ -342,6 +345,7 @@ def platform_paths(home: Optional[Path] = None, platform_name: Optional[str] = N
         "third_party_dirs": third_party_dirs,
         "proxy_log_dirs": proxy_log_dirs,
         "chrome_roots": chrome_roots,
+        "edge_roots": edge_roots,
         "firefox_roots": firefox_roots,
     }
 
@@ -591,6 +595,22 @@ def audit_environment(
                         details={"is_set": True},
                     )
                 )
+        # Read-only awareness of Claude Cage VM environment (NEVER auto-deleted by ces clean/uninstall!)
+        cage_home = (home or Path.home()) / ".claude-cage"
+        if cage_home.is_dir():
+            report.findings.append(
+                AuditFinding(
+                    scope="third-party",
+                    kind="cage-vm-env",
+                    target=str(cage_home),
+                    action="manual-review",
+                    reason=(
+                        "Claude Cage (CC Cage) isolated VM configuration detected (~/.claude-cage). "
+                        "Preserved read-only; inspect via `ces cage status` or `ces doctor --mode cage`."
+                    ),
+                    details={"config_exists": (cage_home / "config.json").is_file()},
+                )
+            )
 
     # 5. proxy-logs scope
     if "proxy-logs" in selected:

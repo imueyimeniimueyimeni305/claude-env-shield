@@ -89,31 +89,32 @@ def detect_running_browsers() -> Dict[str, List[str]]:
 def _domain_like_clauses(column: str, domains: Sequence[str]) -> Tuple[str, List[str]]:
     clauses: List[str] = []
     params: List[str] = []
+    expr = f"LOWER(COALESCE({column}, ''))"
     for d in domains:
         clean = d.strip().lower().lstrip(".")
-        clauses.append(f"LOWER({column}) = ?")
+        clauses.append(f"{expr} = ?")
         params.append(clean)
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%.{clean}")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://{clean}/%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://%.{clean}/%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://{clean}")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://%.{clean}")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://{clean}?%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://%.{clean}?%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://{clean}:%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://%.{clean}:%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://{clean}#%")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%://%.{clean}#%")
     return "(" + " OR ".join(clauses) + ")", params
 
@@ -130,9 +131,10 @@ def _partition_like_clauses(column: str, domains: Sequence[str]) -> Tuple[str, L
     """Match CHIPS top_frame_site_key / Firefox originAttributes (^partitionKey=...) referencing target domains."""
     clauses: List[str] = []
     params: List[str] = []
+    expr = f"LOWER(COALESCE({column}, ''))"
     for d in domains:
         clean = d.strip().lower().lstrip(".")
-        clauses.append(f"LOWER({column}) LIKE ?")
+        clauses.append(f"{expr} LIKE ?")
         params.append(f"%{clean}%")
     return "(" + " OR ".join(clauses) + ")", params
 
@@ -295,12 +297,35 @@ def _audit_single_chromium_profile(
                             ).fetchone()[0]
                         )
                     if _table_exists(conn, "downloads"):
+                        d_clauses: List[str] = []
+                        d_params: List[str] = []
                         for dcol in ("tab_url", "site_url", "tab_referrer_url"):
                             if _column_exists(conn, "downloads", dcol):
                                 wd, pd = _domain_like_clauses(dcol, domains)
-                                counts["downloads"] += int(
-                                    conn.execute(f"SELECT COUNT(*) FROM downloads WHERE {wd}", pd).fetchone()[0]
-                                )
+                                d_clauses.append(wd)
+                                d_params.extend(pd)
+                        if d_clauses:
+                            counts["downloads"] += int(
+                                conn.execute(
+                                    f"SELECT COUNT(*) FROM downloads WHERE ({' OR '.join(d_clauses)})",
+                                    d_params,
+                                ).fetchone()[0]
+                            )
+                    if _table_exists(conn, "visited_links"):
+                        vl_clauses: List[str] = []
+                        vl_params: List[str] = []
+                        for vcol in ("top_level_url", "frame_url"):
+                            if _column_exists(conn, "visited_links", vcol):
+                                wv, pv = _domain_like_clauses(vcol, domains)
+                                vl_clauses.append(wv)
+                                vl_params.extend(pv)
+                        if vl_clauses:
+                            counts["history_urls"] += int(
+                                conn.execute(
+                                    f"SELECT COUNT(*) FROM visited_links WHERE ({' OR '.join(vl_clauses)})",
+                                    vl_params,
+                                ).fetchone()[0]
+                            )
                 finally:
                     conn.close()
             except (OSError, sqlite3.Error):

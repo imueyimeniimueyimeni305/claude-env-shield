@@ -81,6 +81,8 @@ CLI_GROUP_FLAG_NON_ASCII_RE = re.compile(
 CJK_ALLOWED_REL_PATHS = frozenset({
     "README.zh-CN.md",
     "src/claude_env_shield/privacy.py",
+    "src/claude_env_shield/manual_gen.py",
+    "cage-plugin/claude-env-shield/i18n.json",
 })
 
 
@@ -91,7 +93,7 @@ def _is_allowed_ipv4(raw: str) -> bool:
         return True  # Not a valid IPv4 (e.g. version string like 0.1.0.0 or out-of-range)
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
         return True
-    if raw == "255.255.255.255":
+    if raw in ("255.255.255.255", "128.0.0.0"):
         return True
     if raw in ALLOWED_PUBLIC_IPV4S:
         return True

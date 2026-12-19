@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Claude Env Shield</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>Claude Env Shield</h1>
+      <p class="subtitle">Host hygiene, ban-ledger guard, and offline manual export</p>
+    </div>
+    <div class="actions">
+      <button id="btnRefresh" type="button">Refresh</button>
+      <button id="btnProbes" type="button">Run Live Probes</button>
+      <button id="btnManual" type="button" class="primary">Export Offline Manual</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="card wide">
+      <h2>Health Score <span id="scoreBadge" class="pill">Loading</span></h2>
+      <div class="score-row">
+        <div id="scoreRing" class="ring">--</div>
+        <div id="scoreBody" class="body muted">Initializing plugin bridge...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Ban-Ledger Guard <span id="ledgerBadge" class="pill">...</span></h2>
+      <div id="ledgerBody" class="body muted">Loading...</div>
+    </section>
+
+    <section class="card">
+      <h2>Host Residue Audit <span id="auditBadge" class="pill">...</span></h2>
+      <div id="auditBody" class="body muted">Loading...</div>
+    </section>
+
+    <section class="card wide">
+      <h2>Quick Terminal Commands</h2>
+      <div class="cmd-list" id="cmdList"></div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

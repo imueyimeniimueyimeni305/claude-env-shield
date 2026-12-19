@@ -279,6 +279,38 @@ function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
         if ($ex -and ($ex -match '[\\/]')) { & $addPath $ex }
     }
 
+    # Auto-exempt Claude Cage (CC Cage) runtime executables so host IPv4 firewall never causes node.bind.refused
+    $cageRoots = @()
+    try {
+        foreach ($regPath in @(
+            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage',
+            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClaudeCage'
+        )) {
+            if (Test-Path -LiteralPath $regPath) {
+                $loc = (Get-ItemProperty -LiteralPath $regPath -Name InstallLocation -ErrorAction SilentlyContinue).InstallLocation
+                if ($loc) { $cageRoots += ([IO.Path]::GetFullPath($loc).TrimEnd('\').ToLowerInvariant() + '\') }
+            }
+        }
+    } catch { }
+    foreach ($defCage in @(
+        (Join-Path $local 'Programs\Cage'),
+        'D:\Cage'
+    )) {
+        if ($defCage -and (Test-Path -LiteralPath $defCage -PathType Container)) {
+            $cageRoots += ([IO.Path]::GetFullPath($defCage).TrimEnd('\').ToLowerInvariant() + '\')
+        }
+    }
+    if ($cageRoots.Count -gt 0) {
+        foreach ($k in @($found.Keys)) {
+            foreach ($cr in $cageRoots) {
+                if ($k.StartsWith($cr)) {
+                    $found.Remove($k)
+                    break
+                }
+            }
+        }
+    }
+
     return @($found.Values | Sort-Object)
 }
 

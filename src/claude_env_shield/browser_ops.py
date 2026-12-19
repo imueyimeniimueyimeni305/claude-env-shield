@@ -1185,3 +1185,129 @@ def clean_claude_browser_site_data(
         "failed_paths": failed_paths,
         "backup_dir": str(tx.run_dir) if cleaned else None,
     }
+
+
+def align_browser_languages(
+    *,
+    lang: str = "en-US",
+    browser: str = "all",
+    apply: bool = False,
+    backup_root: Optional[Path] = None,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Audit or align Accept-Language / selected_languages / Local State app_locale across Chrome and Edge profiles."""
+    from .browser_sqlite import detect_running_browsers
+
+    clean_lang = str(lang or "en-US").strip()
+    if not clean_lang or any(ch in clean_lang for ch in " ;&|\"'`$<>"):
+        raise ValueError(f"Invalid language tag: {lang!r}")
+    base_lang = clean_lang.split("-")[0]
+    lang_list = f"{clean_lang},{base_lang}" if base_lang and base_lang != clean_lang else clean_lang
+
+    target_browsers = ["chrome", "edge"] if browser == "all" else [browser.lower().strip()]
+    paths = platform_paths(home=home, platform_name=platform_name)
+    root_map: Dict[str, List[Path]] = {
+        "chrome": list(paths.get("chrome_roots") or []),
+        "edge": list(paths.get("edge_roots") or []),
+    }
+
+    if apply and home is None:
+        running = detect_running_browsers()
+        active = [b for b in target_browsers if running.get(b)]
+        if active:
+            raise RuntimeError(
+                f"Close running browser(s) before aligning Preferences/Local State: {', '.join(active)}"
+            )
+
+    candidates: List[Dict[str, Any]] = []
+    updated: List[Dict[str, Any]] = []
+    tx: Optional[BackupTransaction] = None
+
+    def _ensure_tx() -> BackupTransaction:
+        nonlocal tx
+        if tx is None:
+            tx = BackupTransaction(backup_root or ((home or Path.home()) / ".ces-backups"), label="ces-browser-lang")
+        return tx
+
+    for bname in target_browsers:
+        for root in root_map.get(bname, []):
+            if not root.is_dir():
+                continue
+            ls_file = root / "Local State"
+            if ls_file.is_file():
+                try:
+                    ls_data = json.loads(ls_file.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    ls_data = None
+                if isinstance(ls_data, dict):
+                    cur_app = str((ls_data.get("intl") or {}).get("app_locale") or "")
+                    needs = cur_app.lower() != clean_lang.lower()
+                    candidates.append(
+                        {
+                            "browser": bname,
+                            "profile": "Local State",
+                            "path": str(ls_file),
+                            "current_app_locale": cur_app or "(unset)",
+                            "target_lang": clean_lang,
+                            "needs_update": needs,
+                        }
+                    )
+                    if apply and needs:
+                        _ensure_tx().snapshot_copy(ls_file, scope="browser-lang", note=f"Pre-align {bname} Local State")
+                        intl_ls = ls_data.setdefault("intl", {})
+                        if isinstance(intl_ls, dict):
+                            intl_ls["app_locale"] = clean_lang
+                        atomic_write_text(ls_file, json.dumps(ls_data, ensure_ascii=False, indent=2) + "\n")
+                        updated.append({"browser": bname, "profile": "Local State", "path": str(ls_file)})
+
+            for sub in sorted(root.iterdir()):
+                if not sub.is_dir() or (sub.name != "Default" and not sub.name.startswith("Profile ")):
+                    continue
+                pref_file = sub / "Preferences"
+                if not pref_file.is_file():
+                    continue
+                try:
+                    prefs = json.loads(pref_file.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    continue
+                if not isinstance(prefs, dict):
+                    continue
+                intl = prefs.get("intl") if isinstance(prefs.get("intl"), dict) else {}
+                cur_al = str(intl.get("accept_languages") or "")
+                cur_sl = str(intl.get("selected_languages") or "")
+                needs = cur_al != lang_list or cur_sl != lang_list
+                candidates.append(
+                    {
+                        "browser": bname,
+                        "profile": sub.name,
+                        "path": str(pref_file),
+                        "current_accept_languages": cur_al or "(default)",
+                        "current_selected_languages": cur_sl or "(default)",
+                        "target_languages": lang_list,
+                        "needs_update": needs,
+                    }
+                )
+                if apply and needs:
+                    _ensure_tx().snapshot_copy(
+                        pref_file, scope="browser-lang", note=f"Pre-align {bname} {sub.name} Preferences"
+                    )
+                    intl_w = prefs.setdefault("intl", {})
+                    if isinstance(intl_w, dict):
+                        intl_w["accept_languages"] = lang_list
+                        intl_w["selected_languages"] = lang_list
+                    atomic_write_text(pref_file, json.dumps(prefs, ensure_ascii=False, indent=2) + "\n")
+                    updated.append({"browser": bname, "profile": sub.name, "path": str(pref_file)})
+
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "target_lang": clean_lang,
+        "target_languages": lang_list,
+        "browser_filter": browser,
+        "inspected_count": len(candidates),
+        "needs_update_count": sum(1 for c in candidates if c.get("needs_update")),
+        "updated_count": len(updated),
+        "candidates": candidates,
+        "updated": updated,
+        "backup_dir": str(tx.run_dir) if tx is not None else None,
+    }

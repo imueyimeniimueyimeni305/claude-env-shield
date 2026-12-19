@@ -1,0 +1,39 @@
+{
+  "name": "claude-env-shield",
+  "displayName": "Claude Env Shield",
+  "version": "1.4.0",
+  "description": "Local host hygiene audit, ban-ledger IP collision check, 0-100 health score, and offline HTML manual export.",
+  "icon": "icon.svg",
+  "engines": {
+    "cage": ">=0.2.0"
+  },
+  "kind": "host",
+  "permissions": [
+    "commands",
+    "files"
+  ],
+  "categories": [
+    "system",
+    "network"
+  ],
+  "contributes": {
+    "mcpServers": [
+      {
+        "id": "env-shield",
+        "command": [
+          "python3",
+          "server.py"
+        ]
+      }
+    ],
+    "views": [
+      {
+        "id": "env-shield-panel",
+        "title": "Env Shield",
+        "icon": "icon.svg",
+        "entry": "view/index.html",
+        "server": "env-shield"
+      }
+    ]
+  }
+}

@@ -40,20 +40,33 @@ UDP_NON_DNS_PORT_RANGES: Tuple[str, ...] = ("1-52", "54-852", "854-65535")
 # added to App-Direct (would bypass residential proxy / fail-closed isolation!).
 FORBIDDEN_APP_DIRECT_BINARIES = frozenset(
     {
-        # Browsers & embedded webviews
+        # Browsers & embedded webviews (Windows + macOS/Linux extensionless)
         "chrome.exe",
+        "chrome",
+        "google chrome",
         "msedge.exe",
+        "msedge",
+        "microsoft edge",
         "firefox.exe",
+        "firefox",
         "brave.exe",
+        "brave",
+        "brave browser",
         "opera.exe",
+        "opera",
         "vivaldi.exe",
+        "vivaldi",
         "arc.exe",
+        "arc",
         "chromium.exe",
+        "chromium",
         "iexplore.exe",
         "safari.exe",
+        "safari",
         "msedgewebview2.exe",
         "webview2.exe",
         "wechatappex.exe",
+        "wechatappex",
         "qqbrowser.exe",
         "360chrome.exe",
         "360se.exe",
@@ -64,32 +77,62 @@ FORBIDDEN_APP_DIRECT_BINARIES = frozenset(
         "claude.exe",
         "claude-code.exe",
         "claude",
+        "claude-code",
+        # AI / developer IDEs that may invoke Claude or Anthropic APIs
+        "code.exe",
+        "code",
+        "cursor.exe",
+        "cursor",
+        "windsurf.exe",
+        "windsurf",
+        "antigravity.exe",
+        "antigravity",
+        "codex.exe",
+        "codex",
         # Generic runtimes, shells, and CLI HTTP clients
         "node.exe",
+        "node",
         "bun.exe",
+        "bun",
         "deno.exe",
+        "deno",
         "python.exe",
         "pythonw.exe",
+        "python",
+        "python3",
         "powershell.exe",
         "pwsh.exe",
+        "pwsh",
         "cmd.exe",
         "wt.exe",
         "wsl.exe",
         "bash.exe",
+        "bash",
+        "zsh",
+        "sh",
         "ssh.exe",
+        "ssh",
         "curl.exe",
+        "curl",
         "wget.exe",
+        "wget",
+        "git.exe",
+        "git",
     }
 )
 
 
 def is_forbidden_app_direct_binary(name_or_path: str) -> bool:
-    """Return True if a binary name or full path belongs to a browser, Claude, or generic runtime."""
+    """Return True if a binary name or full path belongs to a browser, Claude, AI IDE, or generic runtime."""
     raw = str(name_or_path or "").strip()
     if not raw:
         return True
     base = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return base in FORBIDDEN_APP_DIRECT_BINARIES
+    if base in FORBIDDEN_APP_DIRECT_BINARIES:
+        return True
+    if base.endswith(".exe") and base[:-4] in FORBIDDEN_APP_DIRECT_BINARIES:
+        return True
+    return False
 
 # Public & domestic DoH/HTTPDNS resolvers that MUST NOT be punched through physical-NIC block rules
 # (constructed structurally via integer octets to keep sanitization strictly clean).

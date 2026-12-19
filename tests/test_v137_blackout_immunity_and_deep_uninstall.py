@@ -50,7 +50,7 @@ def _eval_js_main(js_path: Path, input_cfg: dict) -> dict:
 
 
 def test_v137_part_a_china_bootstrap_doh_and_firewall_self_test_invariants(tmp_path: Path) -> None:
-    assert __version__ == "1.3.7"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 3, 7)
 
     # CLI exposes --skip-connectivity-check on clash-harden
     parser = cli.build_parser()

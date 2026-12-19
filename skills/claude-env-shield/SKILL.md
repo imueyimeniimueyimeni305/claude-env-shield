@@ -3,7 +3,7 @@ name: claude-env-shield
 description: All-in-one local environment audit, auto-discovered proxy/Clash config, backup-first residue cleanup, multi-slot identity switching, isolated browser launcher, 0-100 health scoring, 401/403/429/529 triage, and cross-platform fail-closed egress guard for Claude & Claude Code.
 ---
 
-# claude-env-shield Agent Skill (v1.0.0)
+# claude-env-shield Agent Skill (v1.4.0)
 
 You are operating the `claude-env-shield` (`ces`) toolkit to help a user audit, clean, align, isolate, or harden their environment for Claude / Claude Code.
 
@@ -24,7 +24,10 @@ You are operating the `claude-env-shield` (`ces`) toolkit to help a user audit, 
 
 - **Auto-Discovery & Config**: `ces init --save` | `ces config show`
 - **Post-Ban Reset, Backups Purge & Hard Pre-Flight Gate**: `ces reset-wizard --banned-slot <old> --purge-all-claude-dir --purge-deep-browser-caches --apply` | `ces preflight --target-slot <new> --bind-slot` | `ces backups purge --apply` | `ces ban-record` | `ces ban-list`
-- **Audit & Score**: `ces audit --scopes all` | `ces doctor --run-probes` | `ces doctor --skip-clash --skip-firewall` | `ces ui --open`
+- **Audit & Score**: `ces audit --scopes all` | `ces doctor --target-slot <slot> --run-probes` | `ces doctor --mode cage` | `ces doctor --skip-clash --skip-firewall` | `ces ui --open`
+- **Offline Interactive HTML Manual**: `ces manual --run-probes --open` | `ces manual --portable --output <path>`
+- **CC Cage Dual-Engine & Sidebar Plugin**: `ces cage detect` | `ces cage status` | `ces cage install-plan` | `ces cage sync-proxy --apply` | `ces cage install-plugin --apply` | `ces doctor --mode cage` | `ces preflight --mode cage` | `ces reset-wizard --mode cage --apply`
+- **Safe Plan-A Locale & Browser Alignment**: `ces align --from-proxy --apply` | `ces align --locale en-US --apply` | `ces browser align-lang --lang en-US --apply`
 - **Forensic Uninstall & SQLite Scrub**: `ces uninstall --scan-workspace <dir>` | `ces uninstall --include-browser-cookies --purge-all-claude-dir --purge-os-credentials --include-proxy-logs --apply` | `ces browser audit-cookies` | `ces browser clean-cookies --apply`
 - **Cleanup & Privacy**: `ces clean --scopes identity,telemetry,sessions,proxy-logs --apply` | `ces restore --manifest <path>` | `ces privacy audit` | `ces privacy apply`
 - **Granular Sessions**: `ces sessions list` | `ces sessions prune --older-than-days 30 --apply`

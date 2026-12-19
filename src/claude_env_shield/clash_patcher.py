@@ -28,13 +28,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import yaml
 
-from .app_direct import AppDirectPolicy, is_forbidden_app_direct_binary
+from .app_direct import AppDirectPolicy, FORBIDDEN_APP_DIRECT_BINARIES, is_forbidden_app_direct_binary
 from .backup import BackupTransaction, atomic_write_text, restore_from_manifest
 from .clash_client import ClashClient, default_clash_verge_dir, load_yaml_file
 from .guard_config import (
     QUIC_8443_REJECT_RULE,
     QUIC_REJECT_RULE,
     RESIDENTIAL_PINNED_DOMAINS,
+    SENSITIVE_NON_DIRECT_DOMAINS,
+    SENSITIVE_NON_DIRECT_KEYWORDS,
     TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES,
     build_pinned_domain_quic_reject_rules,
     build_stun_egress_rules,
@@ -181,9 +183,11 @@ def build_hardening_js_block(
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
     inject_cn_geosite: bool = False,
     inject_cn_geoip: bool = False,
+    preserve_custom_domestic_direct: bool = False,
 ) -> str:
     """Build an idempotent fail-closed JS wrapper with strict CIDR LAN check, QUIC reject,
     AI/Cloudflare/Stripe/OAuth/STUN pinning ABOVE App-Direct PROCESS-PATH rules, optional
+    custom domestic DIRECT preservation (strictly blocking browsers/Claude/IDEs/sensitive domains),
     geo-verified CN website direct rules before MATCH, circular-safe DoH, strict-route & sniffer."""
     mgmt_cidrs = sorted({f"{ipaddress.IPv4Address(str(ip).strip())}/32" for ip in management_ips})
     app_rules = [
@@ -192,6 +196,9 @@ def build_hardening_js_block(
         if str(p).strip() and not is_forbidden_app_direct_binary(str(p).strip())
     ]
     trusted_proc_names = sorted(TRUSTED_DOMESTIC_REMOTE_PROCESS_NAMES)
+    forbidden_binaries = sorted(FORBIDDEN_APP_DIRECT_BINARIES)
+    sensitive_domains = list(SENSITIVE_NON_DIRECT_DOMAINS)
+    sensitive_keywords = list(SENSITIVE_NON_DIRECT_KEYWORDS)
     pinned_quic_rules = build_pinned_domain_quic_reject_rules()
     pinned_domain_rules = [f"DOMAIN-SUFFIX,{dom},{residential_group}" for dom in RESIDENTIAL_PINNED_DOMAINS]
     global_quic_rules = [QUIC_REJECT_RULE, QUIC_8443_REJECT_RULE]
@@ -252,6 +259,10 @@ def build_hardening_js_block(
         f"    const APP_DIRECT_RULES = {json.dumps(app_rules, ensure_ascii=False)};\n"
         f"    const CN_DIRECT_RULES = {json.dumps(cn_direct_rules, ensure_ascii=False)};\n"
         f"    const TRUSTED_PROC_NAMES = new Set({json.dumps(trusted_proc_names, ensure_ascii=False)});\n"
+        f"    const FORBIDDEN_BINS = new Set({json.dumps(forbidden_binaries, ensure_ascii=False)});\n"
+        f"    const SENSITIVE_DOMS = {json.dumps(sensitive_domains, ensure_ascii=False)};\n"
+        f"    const SENSITIVE_KWS = {json.dumps(sensitive_keywords, ensure_ascii=False)};\n"
+        f"    const PRESERVE_CUSTOM_DIRECT = {'true' if preserve_custom_domestic_direct else 'false'};\n"
         f"    const LISTENER_PORT = {lport_js};\n"
         f"    const FIRST_HOP_HOSTS = {json.dumps(hosts_map, ensure_ascii=False)};\n"
         "    let hasResGroup = false;\n"
@@ -303,6 +314,31 @@ def build_hardening_js_block(
         "    }\n"
         "    const appDirectSet = new Set(APP_DIRECT_RULES.map((r) => String(r).trim().toLowerCase()));\n"
         "    const cnRuleSets = new Set(['cn', 'cncidr', 'cn-cidr', 'china', 'china-ip', 'china-domain', 'direct', 'geolocation-cn', 'gfw-direct']);\n"
+        "    function __cesIsForbiddenBin(nameOrPath) {\n"
+        "      const raw = String(nameOrPath || '').trim();\n"
+        "      if (!raw) return true;\n"
+        "      const base = raw.replace(/\\\\/g, '/').split('/').pop().toLowerCase();\n"
+        "      if (FORBIDDEN_BINS.has(base)) return true;\n"
+        "      if (base.endsWith('.exe') && FORBIDDEN_BINS.has(base.slice(0, -4))) return true;\n"
+        "      return false;\n"
+        "    }\n"
+        "    function __cesIsSensitiveDom(kind, payload) {\n"
+        "      const val = String(payload || '').trim().toLowerCase().replace(/^\\.+/, '');\n"
+        "      if (!val || val === '*' || val === '+' || val === 'all') return true;\n"
+        "      if (kind === 'DOMAIN' || kind === 'DOMAIN-SUFFIX') {\n"
+        "        for (const d of SENSITIVE_DOMS) {\n"
+        "          if (val === d || val.endsWith('.' + d) || d.endsWith('.' + val)) return true;\n"
+        "        }\n"
+        "        return val.includes('stun');\n"
+        "      }\n"
+        "      if (kind === 'DOMAIN-KEYWORD') {\n"
+        "        return SENSITIVE_KWS.some((kw) => val.includes(kw) || kw.includes(val));\n"
+        "      }\n"
+        "      if (kind === 'RULE-SET') {\n"
+        "        return ['proxy', 'gfw', 'global', 'ai', 'claude', 'anthropic', 'openai', 'google', 'foreign', 'reject', 'ad'].some((b) => val.includes(b));\n"
+        "      }\n"
+        "      return true;\n"
+        "    }\n"
         "    function __cesRewriteRules(list) {\n"
         "      return (Array.isArray(list) ? list : []).map((rule) => {\n"
         "        const parts = String(rule).split(',').map((s) => s.trim());\n"
@@ -313,12 +349,13 @@ def build_hardening_js_block(
         "          (up[0] === 'GEOSITE' && up[1] === 'PRIVATE') ||\n"
         "          (up[0] === 'IP-CIDR' && __cesIsStrictLanCidr(parts[1]));\n"
         "        const low1 = String(parts[1] || '').toLowerCase();\n"
-        "        const isApprovedAppPath = up[0] === 'PROCESS-PATH' && appDirectSet.has(parts.join(',').toLowerCase());\n"
-        "        const isTrustedProcName = up[0] === 'PROCESS-NAME' && TRUSTED_PROC_NAMES.has(low1);\n"
+        "        const isApprovedAppPath = up[0] === 'PROCESS-PATH' && (appDirectSet.has(parts.join(',').toLowerCase()) || (PRESERVE_CUSTOM_DIRECT && !__cesIsForbiddenBin(parts[1])));\n"
+        "        const isTrustedProcName = up[0] === 'PROCESS-NAME' && ((PRESERVE_CUSTOM_DIRECT && !__cesIsForbiddenBin(parts[1])) || TRUSTED_PROC_NAMES.has(low1));\n"
         "        const isCn = (up[0] === 'GEOIP' && low1 === 'cn') ||\n"
         "          (up[0] === 'GEOSITE' && (low1 === 'cn' || low1 === 'geolocation-cn')) ||\n"
         "          (up[0] === 'DOMAIN-SUFFIX' && low1 === 'cn') ||\n"
-        "          (up[0] === 'RULE-SET' && (cnRuleSets.has(low1) || low1.endsWith('-cn') || low1.startsWith('cn-')));\n"
+        "          (up[0] === 'RULE-SET' && (cnRuleSets.has(low1) || low1.endsWith('-cn') || low1.startsWith('cn-'))) ||\n"
+        "          (PRESERVE_CUSTOM_DIRECT && ['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'RULE-SET'].includes(up[0]) && !__cesIsSensitiveDom(up[0], parts[1]));\n"
         "        if (!isLan && !isCn && !isApprovedAppPath && !isTrustedProcName) {\n"
         "          parts[tIdx] = RES_GROUP;\n"
         "        }\n"
@@ -333,7 +370,13 @@ def build_hardening_js_block(
         "    const remainingRules = [];\n"
         "    for (const r of rewritten) {\n"
         "      const ps = String(r).split(',').map((s) => s.trim());\n"
-        "      if (ps.length >= 3 && ps[0].toUpperCase() === 'PROCESS-NAME' && ps[ps.length - 1].toUpperCase() === 'DIRECT' && TRUSTED_PROC_NAMES.has(ps[1].toLowerCase())) {\n"
+        "      const kind0 = (ps[0] || '').toUpperCase();\n"
+        "      const isDirectTail = ps.length >= 3 && ps[ps.length - 1].toUpperCase() === 'DIRECT';\n"
+        "      const isPromotableProc = isDirectTail && (\n"
+        "        (kind0 === 'PROCESS-PATH' && !__cesIsForbiddenBin(ps[1])) ||\n"
+        "        (kind0 === 'PROCESS-NAME' && ((PRESERVE_CUSTOM_DIRECT && !__cesIsForbiddenBin(ps[1])) || TRUSTED_PROC_NAMES.has(ps[1].toLowerCase())))\n"
+        "      );\n"
+        "      if (isPromotableProc) {\n"
         "        promotedProcRules.push(r);\n"
         "      } else {\n"
         "        remainingRules.push(r);\n"
@@ -489,6 +532,7 @@ def hot_harden_clash_verge(
     resolve_domain_hops: bool = False,
     hosts_from_plan: Optional[Path] = None,
     auto_cn_direct: bool = True,
+    preserve_custom_domestic_direct: bool = True,
     skip_connectivity_check: bool = False,
     apply: bool = False,
     hot_reload: bool = True,
@@ -591,6 +635,7 @@ def hot_harden_clash_verge(
         "enable_auto_route": enable_auto_route,
         "auto_cn_direct": auto_cn_direct,
         "auto_cn_direct_rules": planned_cn_rules,
+        "preserve_custom_domestic_direct": preserve_custom_domestic_direct,
         "management_ip_count": len(mgmt_list),
         "app_direct_binary_count": len(app_paths),
         "resolved_first_hop_domains": sorted(resolved_hosts_map.keys()),
@@ -631,6 +676,7 @@ def hot_harden_clash_verge(
         resolved_first_hop_hosts=resolved_hosts_map or None,
         inject_cn_geosite=inject_cn_geosite,
         inject_cn_geoip=inject_cn_geoip,
+        preserve_custom_domestic_direct=preserve_custom_domestic_direct,
     )
 
     try:
@@ -698,6 +744,7 @@ def hot_harden_clash_verge(
                 app_direct_paths=app_paths,
                 enable_auto_route=enable_auto_route,
                 preserve_process_direct_rules=True,
+                preserve_custom_domestic_direct=preserve_custom_domestic_direct,
                 listener_port=listener_port,
                 resolved_first_hop_hosts=resolved_hosts_map or None,
                 inject_cn_geosite=inject_cn_geosite,

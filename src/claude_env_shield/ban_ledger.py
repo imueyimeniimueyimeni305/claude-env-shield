@@ -383,6 +383,8 @@ def run_preflight_gate(
     location_override: Optional[Dict[str, Any]] = None,
     domestic_audit_override: Optional[Dict[str, Any]] = None,
     conflict_override: Optional[Dict[str, Any]] = None,
+    isolation_mode: str = "host",
+    cage_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Hard pre-registration/pre-login readiness gate uniting local hygiene, firewall, probes & ban-ledger.
 
@@ -404,6 +406,7 @@ def run_preflight_gate(
 
     eff_fw_mode = (firewall_mode or "strict").strip().lower()
     eff_skip_fw = bool(skip_firewall or eff_fw_mode == "off")
+    eff_iso = (isolation_mode or "host").strip().lower()
     eff_port = (
         expected_listener_port
         if expected_listener_port is not None
@@ -416,7 +419,7 @@ def run_preflight_gate(
         residential_group=residential_group,
         expected_listener_port=eff_port,
         target_browser_slot=target_browser_slot,
-        run_probes=run_probes and probe_override is None,
+        run_probes=run_probes and probe_override is None and eff_iso != "cage",
         proxy_url=proxy_url,
         proxy_mode=proxy_mode,
         skip_clash=skip_clash,
@@ -431,7 +434,78 @@ def run_preflight_gate(
         location_override=location_override,
         domestic_audit_override=domestic_audit_override,
         conflict_override=conflict_override,
+        isolation_mode=eff_iso,
+        cage_override=cage_override,
     )
+
+    if doc.get("isolation_mode") == "cage":
+        h_eff = home or Path.home()
+        cage_live = doc.get("cage") or {}
+        cage_eh = cage_live.get("egress_hash")
+        cage_s24 = cage_live.get("egress_subnet24_hash")
+        ledger_check_c = check_ban_ledger_collisions(
+            egress_hash=cage_eh,
+            egress_subnet24_hash=cage_s24,
+            browser_slot=target_browser_slot,
+            home=h_eff,
+            ledger_path=ledger_path,
+        )
+        aud_c = audit_environment(
+            scopes=["identity", "telemetry", "sessions", "third-party"],
+            home=home,
+            platform_name=platform_name,
+            check_processes=home is None,
+        )
+        actionable_c = [f.to_dict() for f in aud_c.findings if f.action != "manual-review"]
+        backups_c = list_backup_runs(h_eff / ".ces-backups")
+        trash_c = audit_os_trash_claude_residues(home=h_eff, platform_name=platform_name)
+
+        c_blockers: List[str] = list(doc.get("findings") or [])
+        c_warnings: List[str] = list(doc.get("notes") or [])
+        if actionable_c and "host_claude_residue_remaining_with_cage" not in c_blockers:
+            c_blockers.append(f"local_claude_residue_remaining ({len(actionable_c)} item(s))")
+        if backups_c.get("run_count", 0) > 0:
+            bmsg = f"unpurged_plaintext_backups_in_ces_backups ({backups_c['run_count']} run(s), {backups_c['total_mb']} MB)"
+            if allow_plaintext_backups:
+                c_warnings.append(bmsg)
+            else:
+                c_blockers.append(bmsg)
+        if trash_c.get("count", 0) > 0:
+            tmsg = f"claude_uninstall_backups_still_in_os_trash ({trash_c['count']} item(s))"
+            if allow_plaintext_backups:
+                c_warnings.append(tmsg)
+            else:
+                c_blockers.append(tmsg)
+        if not ledger_check_c["ok"]:
+            for col in ledger_check_c["collisions"]:
+                if col["kind"] not in c_blockers:
+                    c_blockers.append(col["kind"])
+        for w in ledger_check_c.get("warnings") or []:
+            if w["kind"] not in c_warnings:
+                c_warnings.append(w["kind"])
+        if not cage_eh and cage_live.get("installed") and not cage_live.get("account_locked"):
+            c_warnings.append("cage_egress_ip_hash_not_reported_by_status_verify_in_cage_network_panel")
+
+        ready_c = len(c_blockers) == 0
+        bound_c = None
+        if ready_c and bind_active_slot and target_browser_slot and cage_eh:
+            bound_c = bind_active_slot_egress(target_browser_slot, cage_eh, home=h_eff, ledger_path=ledger_path)
+        return {
+            "gate": "preflight",
+            "isolation_mode": "cage",
+            "ready": ready_c,
+            "blocker_count": len(c_blockers),
+            "blockers": c_blockers,
+            "warning_count": len(c_warnings),
+            "warnings": c_warnings,
+            "health": doc.get("health"),
+            "cage": cage_live,
+            "ban_ledger_check": ledger_check_c,
+            "active_slot_binding": bound_c,
+            "local_actionable_residue_count": len(actionable_c),
+            "plaintext_backups_remaining_count": backups_c.get("run_count", 0),
+            "human_sign_off_required": list(HUMAN_SIGN_OFF_CHECKLIST),
+        }
 
     aud = audit_environment(
         scopes=["identity", "telemetry", "sessions", "third-party"],
@@ -691,6 +765,12 @@ def run_preflight_gate(
     if running_browsers and not sql_aud.get("locked_profile_count"):
         warnings.append(f"browsers_currently_running ({', '.join(running_browsers)})")
 
+    # Preserve non-blocking advisory warning when daily host Chrome has Chinese prefs while using a clean isolated slot
+    if target_browser_slot and "chrome_profiles_with_zh_language" not in warnings and "chrome_profiles_with_zh_language" not in blockers:
+        chrome_profs = ((doc.get("browsers") or {}).get("chrome") or {}).get("profiles") or []
+        if any(p.get("has_zh") for p in chrome_profs if isinstance(p, dict)):
+            warnings.append("chrome_profiles_with_zh_language")
+
     # Surface non-blocking advisory notice when claude.ai returned expected Cloudflare JS challenge to Python headless probe
     if isinstance(probes, dict) and "anthropic_edge_blocked" not in blockers:
         anth_eps = probes.get("anthropic_endpoints")
@@ -751,6 +831,8 @@ def run_reset_wizard(
     allow_running_processes: bool = False,
     egress_hash_override: Optional[str] = None,
     egress_subnet24_hash_override: Optional[str] = None,
+    isolation_mode: str = "host",
+    cage_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Single-command post-ban reset orchestrator: record banned IP/slots -> full deep wipe -> privacy re-seed.
 
@@ -767,11 +849,24 @@ def run_reset_wizard(
 
     explicit_home = home is not None
     h = home or Path.home()
+    eff_iso = (isolation_mode or "host").strip().lower()
 
     egress_hash = egress_hash_override
     subnet24_hash = egress_subnet24_hash_override
     egress_probe_error: Optional[str] = None
     wizard_warnings: List[str] = []
+    cage_live_info: Optional[Dict[str, Any]] = None
+    if eff_iso == "cage":
+        from .cage_bridge import inspect_cage_live
+
+        cage_live_info = (
+            dict(cage_override)
+            if cage_override is not None
+            else inspect_cage_live(home=h if explicit_home else None, platform_name=platform_name)
+        )
+        if mark_current_egress_banned and not egress_hash and cage_live_info.get("egress_hash"):
+            egress_hash = cage_live_info.get("egress_hash")
+            subnet24_hash = cage_live_info.get("egress_subnet24_hash")
     if mark_current_egress_banned and not egress_hash:
         if proxy_url:
             _, http_res = probe_http_proxy_egress(proxy_url)
@@ -937,17 +1032,29 @@ def run_reset_wizard(
     )
 
     preflight_proxy_flag = f" --proxy-url {proxy_url}" if proxy_url else ""
+    next_steps = (
+        [
+            "1. Open Claude Cage -> Settings -> Environment & Recovery -> One-Click Machine & Fingerprint Reset (rotates VM UUID/MAC/SMBIOS/machine-id & browser data; preserves host projects & vault).",
+            "2. Inside Claude Cage -> Settings -> Network & Proxy, switch to a BRAND-NEW static residential exit IP in a different /24 subnet.",
+            "3. Run `ces backups purge --apply --shred` and empty OS Trash once host rollback is no longer needed.",
+            "4. Run `ces preflight --mode cage` until ready=true, then complete every item in the human sign-off checklist.",
+        ]
+        if eff_iso == "cage"
+        else [
+            "1. Rotate your static residential exit IP to a BRAND-NEW IP (ban-ledger blocks exact IP reuse & warns on same /24!).",
+            "2. Align OS timezone with your new exit IP (`ces align --from-proxy --apply`) and verify `git config --global user.email` does not reuse the banned email.",
+            "3. Run `ces backups purge --apply --shred` and empty OS Trash once verified.",
+            f"4. Run `ces preflight --target-slot <brand-new-slot>{preflight_proxy_flag} --bind-slot` until ready=true, then complete every item in the human sign-off checklist.",
+        ]
+    )
     return {
         "mode": "apply",
+        "isolation_mode": eff_iso,
         "ban_ledger_recorded": recorded,
         "egress_probe_error": egress_probe_error,
         "warnings": wizard_warnings,
         "uninstall": uninst,
         "privacy_opt_out_reseeded": privacy_seeded,
-        "next_steps_required": [
-            "1. Rotate your static residential exit IP to a BRAND-NEW IP (ban-ledger blocks exact IP reuse & warns on same /24!).",
-            "2. Align OS timezone with your new exit IP (`ces align --from-proxy --apply`) and verify `git config --global user.email` does not reuse the banned email.",
-            "3. Run `ces backups purge --apply --shred` and empty OS Trash once verified.",
-            f"4. Run `ces preflight --target-slot <brand-new-slot>{preflight_proxy_flag} --bind-slot` until ready=true, then complete every item in the human sign-off checklist.",
-        ],
+        "cage": cage_live_info,
+        "next_steps_required": next_steps,
     }

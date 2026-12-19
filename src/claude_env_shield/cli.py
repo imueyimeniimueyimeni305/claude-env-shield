@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.3.7."""
+"""Command-line interface for claude-env-shield v1.4.0."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import List, Optional
 import yaml
 
 from . import __version__
-from .align import align_os_timezone, inspect_claude_cli
+from .align import align_os_locale, align_os_timezone, inspect_claude_cli
 from .app_direct import (
     AppDirectPolicy,
     recompute_block_prefixes_for_policy,
@@ -34,12 +34,20 @@ from .ban_ledger import (
     run_reset_wizard,
 )
 from .browser_ops import (
+    align_browser_languages,
     audit_claude_browser_site_data,
     clean_claude_browser_site_data,
     delete_browser_slot,
     launch_isolated_browser,
 )
 from .browser_sqlite import audit_browser_sqlite_traces, clean_browser_sqlite_traces
+from .cage_bridge import (
+    build_cage_install_plan,
+    detect_cage,
+    inspect_cage_live,
+    install_cage_plugin,
+    sync_proxy_to_cage,
+)
 from .clash_patcher import hot_harden_clash_verge
 from .cleanup import apply_cleanup, audit_environment
 from .env_check import run_doctor
@@ -50,6 +58,7 @@ from .identity import (
     save_identity_slot,
     switch_identity_slot,
 )
+from .manual_gen import write_manual_html
 from .models import VALID_CLEANUP_SCOPES
 from .privacy import (
     apply_claude_permissions_deny,
@@ -182,6 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--skip-clash", action="store_true", help="Skip Clash/Mihomo YAML inspection (hygiene-only / non-Clash mode).")
     p_doc.add_argument("--skip-firewall", action="store_true", help="Skip OS kill-switch firewall check.")
     p_doc.add_argument("--skip-residue-check", action="store_true", help="Skip checking local Claude residue files in score.")
+    p_doc.add_argument("--target-slot", default=None, help="Isolated browser slot name (demotes daily host Chrome zh prefs to 0-pt note when slot is clean).")
+    p_doc.add_argument("--mode", dest="isolation_mode", default="host", choices=["auto", "host", "cage"], help="Isolation mode: host (default), cage (Claude Cage VM dual-engine), or auto.")
 
     # probe
     p_probe = sub.add_parser("probe", help="Run privacy-safe HTTP/SOCKS5 proxy (or direct VPN), STUN UDP, DNS leak, QUIC, ASN, API, and IPv6 probes.")
@@ -260,6 +271,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_br_sql.add_argument("--include-antifraud-domains", action="store_true", help="Also scrub Stripe/Cloudflare/hCaptcha rows.")
     p_br_sql.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
     p_br_sql.add_argument("--no-trash", action="store_true")
+    p_br_lang = br_sub.add_parser(
+        "align-lang",
+        help="Audit or align Accept-Language / selected_languages / Local State app_locale across Chrome and Edge profiles.",
+    )
+    p_br_lang.add_argument("--lang", default="en-US", help="Target BCP-47 language tag (default: en-US).")
+    p_br_lang.add_argument("--browser", default="all", choices=["all", "chrome", "edge"], help="Target browser(s).")
+    p_br_lang.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
+    p_br_lang.add_argument("--apply", action="store_true", help="Apply language alignment (browsers must be closed).")
 
     # ban-ledger, preflight hard gate, and post-ban reset-wizard
     p_br_rec = sub.add_parser("ban-record", help="Record a banned egress IP hash / browser / identity slot into redacted ban-ledger.json.")
@@ -290,6 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--skip-probes", action="store_true")
     p_pre.add_argument("--allow-offline", action="store_true", help="Allow ready=true when --skip-probes is set (NOT recommended).")
     p_pre.add_argument("--bind-slot", action="store_true", help="Bind --target-slot to current exit IP hash when preflight passes.")
+    p_pre.add_argument("--mode", dest="isolation_mode", default="host", choices=["host", "cage"], help="Isolation mode: host (default) or cage (Claude Cage VM cross-boundary gate).")
 
     p_rw = sub.add_parser("reset-wizard", help="Single-command post-ban reset: record ban -> deep wipe all traces -> reseed telemetry opt-out.")
     p_rw.add_argument("--banned-slot", default=None, help="Isolated browser slot to record & recycle.")
@@ -305,6 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("--skip-mark-egress", action="store_true", help="Do not probe/record current egress IP hash.")
     p_rw.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
     p_rw.add_argument("--no-trash", action="store_true")
+    p_rw.add_argument("--mode", dest="isolation_mode", default="host", choices=["host", "cage"], help="Reset mode: host (default) or cage (cleans host traces + preserves ~/.claude-cage + guides Cage machine reset).")
     p_rw.add_argument("--apply", action="store_true", help="Execute full post-ban wipe (dry-run without --apply).")
 
     # forensic deep uninstall
@@ -410,12 +431,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_priv_loc = priv_sub.add_parser("disable-location", help="Check or disable OS physical Location Services (prevents Wi-Fi BSSID coordinate leaks).")
     p_priv_loc.add_argument("--apply", action="store_true", help="Apply OS Location Services disable (Administrator PowerShell on Windows).")
 
-    # OS timezone align & CLI inspector
-    p_align = sub.add_parser("align", help="Preview or apply OS timezone alignment (explicit --tz or auto --from-proxy).")
+    # OS timezone & safe Plan-A regional locale align
+    p_align = sub.add_parser("align", help="Preview or apply OS timezone and safe Plan-A locale alignment (preserves Windows SystemLocale).")
     p_align.add_argument("--tz", default=None, help="Target timezone (IANA name like Europe/London, Asia/Tokyo, or Windows tzutil ID).")
-    p_align.add_argument("--from-proxy", action="store_true", help="Auto-detect target IANA timezone from your current exit IP.")
+    p_align.add_argument("--from-proxy", action="store_true", help="Auto-detect target IANA timezone (and optional locale) from your current exit IP.")
+    p_align.add_argument("--locale", default=None, help="Safe Plan-A OS regional format & home location target (e.g. en-US; never mutates Windows SystemLocale).")
     p_align.add_argument("--proxy-url", default=None, help="Proxy URL used with --from-proxy (default: auto).")
-    p_align.add_argument("--apply", action="store_true", help="Apply timezone change (Windows Admin).")
+    p_align.add_argument("--apply", action="store_true", help="Apply timezone/locale changes.")
 
     sub.add_parser("cli-check", help="Inspect Claude Code CLI binary, install method, version, and active proxy env.")
 
@@ -450,6 +472,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cn-direct",
         action="store_true",
         help="Skip auto-injecting GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN DIRECT rules even when local geo DBs exist.",
+    )
+    p_ch.add_argument(
+        "--strict-rewrite-custom-direct",
+        action="store_true",
+        help="Rewrite custom user domestic DOMAIN-SUFFIX / PROCESS-NAME DIRECT rules to residential group (default preserves safe non-sensitive domestic DIRECT rules).",
     )
     p_ch.add_argument("--listener-port", type=int, default=None, help="Dedicated loopback residential mixed port (default: auto or 7898).")
     p_ch.add_argument("--resolve-domain-hops", action="store_true", help="Resolve domain-based first-hop proxies into pinned hosts: mappings.")
@@ -504,6 +531,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=8765, help="Loopback port (default 8765).")
     p_ui.add_argument("--proxy-url", default=None, help="Local proxy URL for live probes (default: auto).")
     p_ui.add_argument("--open", action="store_true", dest="open_browser", help="Open dashboard in default browser.")
+
+    # standalone offline interactive HTML user manual
+    p_man = sub.add_parser("manual", help="Generate a standalone, zero-dependency, redacted offline interactive HTML user manual.")
+    p_man.add_argument("--output", default=str(Path.home() / ".ces-state" / "Claude-Env-Shield-Manual.html"), help="Output HTML file path.")
+    p_man.add_argument("--lang", default="zh", choices=["zh", "en"], help="Manual language (default: zh).")
+    p_man.add_argument("--run-probes", action="store_true", help="Include live network probes in the embedded score snapshot.")
+    p_man.add_argument("--portable", action="store_true", help="Mask local home username (<USER>) for safe sharing.")
+    p_man.add_argument("--mode", dest="isolation_mode", default="auto", choices=["auto", "host", "cage"], help="Isolation mode context.")
+    p_man.add_argument("--slot", default="slot-a", help="Recommended isolated browser slot name to embed in commands.")
+    p_man.add_argument("--run-dir", default=None, help="Optional firewall RunDir to embed into rollback commands.")
+    p_man.add_argument("--open", action="store_true", dest="open_browser", help="Open generated manual in default browser.")
+
+    # CC Cage (Lee-xeo/Claude-Cage) dual-engine bridge & sidebar plugin manager
+    p_cage = sub.add_parser("cage", help="Discover, bridge Clash proxy chains, inspect, and install sidebar plugin for Claude Cage (CC Cage).")
+    cage_sub = p_cage.add_subparsers(dest="cage_command", required=True)
+    cage_sub.add_parser("detect", help="Detect local Claude Cage CLI, install root, config dir, and firewall exemptions.")
+    cage_sub.add_parser("status", help="Query live Claude Cage capabilities, VM state, and redacted egress via `cage agent`.")
+    cage_sub.add_parser("install-plan", help="Print official verified SHA256SUMS installation commands for Claude Cage.")
+    cage_sub.add_parser("doctor", help="Run cross-boundary 0-100 Claude Cage + host residue + ban-ledger health check.")
+    p_csync = cage_sub.add_parser("sync-proxy", help="Bridge non-loopback Clash relay + residential nodes into Claude Cage via memory stdin.")
+    p_csync.add_argument("--clash-yaml", default=None, help="Source Clash YAML path (default: auto-discovered runtime YAML).")
+    p_csync.add_argument("--source-name", default="CES Imported Nodes", help="Source name inside Cage (1-100 bytes).")
+    p_csync.add_argument("--residential-group", default=None, help="Residential proxy group name.")
+    p_csync.add_argument("--upstream-group", default=None, help="Upstream relay proxy group name.")
+    p_csync.add_argument("--apply", action="store_true", help="Pipe nodes into `cage agent call proxy.import` and apply route.")
+    p_cplug = cage_sub.add_parser("install-plugin", help="Install the bundled Claude Env Shield sidebar plugin into ~/.claude-cage/plugins/.")
+    p_cplug.add_argument("--apply", action="store_true", help="Copy plugin files (zero symlinks) into Cage plugins directory.")
 
     return parser
 
@@ -652,6 +706,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None,
             residential_group=ctx["residential_group"],
             expected_listener_port=ctx["listener_port"],
+            target_browser_slot=args.target_slot,
             run_probes=args.run_probes,
             proxy_url=ctx["proxy_url"],
             proxy_mode=ctx["proxy_mode"],
@@ -660,6 +715,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             check_residues=not args.skip_residue_check,
             configured_app_direct_presets=ctx.get("app_direct_presets"),
             configured_app_direct_extra_exes=ctx.get("app_direct_extra_exes"),
+            isolation_mode=args.isolation_mode,
         )
         _print_json(report)
         return 0 if report.get("overall_ok") else 2
@@ -790,6 +846,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             )
             return 0
+        if args.br_command == "align-lang":
+            _print_json(
+                align_browser_languages(
+                    lang=args.lang,
+                    browser=args.browser,
+                    apply=args.apply,
+                    backup_root=Path(args.backup_dir),
+                )
+            )
+            return 0
 
     if args.command == "ban-record":
         eh = args.egress_hash
@@ -867,6 +933,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None,
             configured_app_direct_presets=ctx.get("app_direct_presets"),
             configured_app_direct_extra_exes=ctx.get("app_direct_extra_exes"),
+            isolation_mode=args.isolation_mode,
         )
         _print_json(res)
         return 0 if res.get("ready") else 2
@@ -888,6 +955,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             workspace_roots=[Path(p) for p in (args.scan_workspace or [])],
             apply=args.apply,
             use_os_trash=not args.no_trash,
+            isolation_mode=args.isolation_mode,
         )
         _print_json(res)
         return 2 if res.get("aborted") else 0
@@ -971,15 +1039,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "align":
         target_tz = args.tz
-        if args.from_proxy and not target_tz:
+        target_locale = args.locale
+        detected_cc: Optional[str] = None
+        if args.from_proxy and (not target_tz):
             ctx = resolve_runtime_context(cli_proxy_url=args.proxy_url)
             meta = probe_egress_metadata(ctx["proxy_url"])
             if not meta.get("ok") or not meta.get("iana_timezone"):
                 raise RuntimeError("Failed to detect exit IP timezone via --from-proxy; pass --tz explicitly.")
             target_tz = str(meta["iana_timezone"])
-        if not target_tz:
-            raise ValueError("Provide --tz <IANA_or_Windows_TZ> or pass --from-proxy to align with your exit IP.")
-        _print_json(align_os_timezone(target_tz, apply=args.apply))
+            detected_cc = str(meta.get("country_code") or "").strip().upper() or None
+        if not target_tz and not target_locale:
+            raise ValueError("Provide --tz <IANA_or_Windows_TZ>, --from-proxy, or --locale <BCP47_tag> (e.g. en-US).")
+        out_align: dict = {}
+        if target_tz:
+            out_align["timezone"] = align_os_timezone(target_tz, apply=args.apply)
+        if target_locale:
+            out_align["locale"] = align_os_locale(target_locale, country_code=detected_cc, apply=args.apply)
+        _print_json(out_align if len(out_align) > 1 else next(iter(out_align.values())))
         return 0
 
     if args.command == "cli-check":
@@ -1077,6 +1153,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 resolve_domain_hops=args.resolve_domain_hops,
                 hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
                 auto_cn_direct=not args.no_cn_direct,
+                preserve_custom_domestic_direct=not args.strict_rewrite_custom_direct,
                 skip_connectivity_check=args.skip_connectivity_check,
                 apply=args.apply,
                 hot_reload=not args.no_reload,
@@ -1164,6 +1241,65 @@ def main(argv: Optional[List[str]] = None) -> int:
         finally:
             srv.server_close()
         return 0
+
+    if args.command == "manual":
+        _print_json(
+            write_manual_html(
+                Path(args.output),
+                lang=args.lang,
+                run_probes=args.run_probes,
+                portable=args.portable,
+                isolation_mode=args.isolation_mode,
+                target_slot=args.slot,
+                run_dir=Path(args.run_dir) if args.run_dir else None,
+                open_browser=args.open_browser,
+            )
+        )
+        return 0
+
+    if args.command == "cage":
+        if args.cage_command == "detect":
+            _print_json(detect_cage())
+            return 0
+        if args.cage_command == "status":
+            _print_json(inspect_cage_live())
+            return 0
+        if args.cage_command == "install-plan":
+            _print_json(build_cage_install_plan())
+            return 0
+        if args.cage_command == "doctor":
+            rep = run_doctor(isolation_mode="cage")
+            _print_json(rep)
+            return 0 if rep.get("overall_ok") else 2
+        if args.cage_command == "sync-proxy":
+            ctx = resolve_runtime_context(
+                cli_residential_group=args.residential_group,
+                cli_upstream_group=args.upstream_group,
+            )
+            yaml_target = Path(args.clash_yaml) if args.clash_yaml else None
+            if yaml_target is None:
+                from .clash_patcher import discover_active_clash_verge_files
+
+                disc = discover_active_clash_verge_files(
+                    clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None
+                )
+                if disc.get("runtime_yaml"):
+                    yaml_target = Path(disc["runtime_yaml"])
+            if yaml_target is None:
+                raise FileNotFoundError("Could not auto-discover Clash runtime YAML; pass --clash-yaml <path>.")
+            _print_json(
+                sync_proxy_to_cage(
+                    clash_yaml=yaml_target,
+                    source_name=args.source_name,
+                    residential_group=ctx.get("residential_group"),
+                    upstream_group=ctx.get("upstream_group"),
+                    apply=args.apply,
+                )
+            )
+            return 0
+        if args.cage_command == "install-plugin":
+            _print_json(install_cage_plugin(apply=args.apply))
+            return 0
 
     return 1
 

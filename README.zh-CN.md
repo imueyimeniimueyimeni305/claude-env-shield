@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.3.7）
+# claude-env-shield（中文说明 · v1.4.0）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -6,16 +6,18 @@
 
 ---
 
-## 两种使用路径（按需选择，不强绑定 Clash）
+## 三种使用路径（按需选择，不强绑定 Clash）
 
 - **路径 A · 纯本地清理 / 换号隔离（无需 Clash、无需修改防火墙）**
-  适合直连用户、常规 VPN 用户或任意 HTTP/SOCKS 代理用户：直接开箱使用 `ces audit`、`ces clean`、`ces uninstall`、`ces reset-wizard`、`ces preflight --skip-clash --skip-firewall`、`ces identity`、`ces browser launch`、`ces sessions`、`ces privacy` 与 `ces ui`。
-- **路径 B · 全栈 Fail-Closed 网络防绕过（Clash / Mihomo + OS 防火墙断网锁）**
-  只需运行一次 `ces init --save`，即可自动发现本机安装的 **Clash Verge Rev / Clash Verge / Clash Nyanpasu / Mihomo Party / FlClash / 独立 Mihomo**，自动推断你自己的策略组名称（兼容单跳住宅或双跳中继链式代理）、监听端口与 TUN 网卡，**不再需要手工填写任何写死的组名或时区**。
+  适合直连用户、常规 VPN 用户或任意 HTTP/SOCKS 代理用户：直接开箱使用 `ces audit`、`ces clean`、`ces uninstall`、`ces reset-wizard`、`ces preflight --skip-clash --skip-firewall`、`ces identity`、`ces browser launch`、`ces sessions`、`ces privacy`、`ces manual` 与 `ces ui`。
+- **路径 B · 宿主机全栈 Fail-Closed 网络防绕过（Clash / Mihomo + OS 精准断网锁）**
+  只需运行一次 `ces init --save`，即可自动发现本机安装的 **Clash Verge Rev / Clash Verge / Clash Nyanpasu / Mihomo Party / FlClash / 独立 Mihomo**，自动推断策略组名称、监听端口与 TUN 网卡；`ces clash-harden --apply` 默认 **100% 保留用户原有安全的自定义国内软件与国内网站直连规则**。
+- **路径 C · CC Cage（Claude Cage）VM 双引擎隔离（`v1.4.0` · 宿主机零干扰）**
+  适合支持虚拟化的主力机——宿主机保持中文、中国时区和全量国内直连，Claude Code / Claude Desktop / 浏览器全部关进 [Lee-xeo/Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) 的轻量 Debian 13 客机；通过 `ces cage detect`、`ces cage sync-proxy --apply`（经内存 stdin 无明文同步 Clash 中转+住宅链）、`ces cage install-plugin --apply`（安装官方规范侧栏插件）、`ces doctor --mode cage`、`ces preflight --mode cage` 与 `ces reset-wizard --mode cage --apply` 打通宿主机残留清理 + 黑名单防撞账本闭环。
 
 ---
 
-## `v1.3.7` 全景能力矩阵
+## `v1.4.0` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -24,9 +26,9 @@
 | **3. 全渠道深度卸载与浏览器 SQLite 精准清理** | 覆盖 Native/npm/bun/winget/MSIX Appx/brew 以及残留的全局 `node_modules/@anthropic-ai` 空目录（Homebrew/nvm/fnm/bun/npm）；支持 `CLAUDE_CONFIG_DIR` 与包装进程识别；IDE 扩展 + `globalStorage` + `state.vscdb` 外科擦除；Chromium 115+ `WebStorage` 桶、深层缓存、Firefox、**全部主流浏览器及 Codex/ChatGPT/Cursor/Windsurf/Antigravity 等 Electron 内置浏览器与 `Partitions/*`（仅精准清理 Claude 行，绝不误伤宿主登录态）**；全浏览器与系统级 `NativeMessagingHosts` 扫描；**系统废纸篓备份残留审计**、`~/Downloads` 安装包只读提醒、Safari TCC 权限透明告警与扩展版 macOS 钥匙串/Win32/Linux 凭据清理 | `ces uninstall --apply`、`ces browser clean-cookies --include-antifraud-domains --apply`、`ces browser delete-slot <槽位> --apply` |
 | **4. 物理定位关闭 + Claude 目录隔离 + 备份清理** | 默认纯只读审计；**自动检查并支持一键关闭系统物理定位服务**（Windows 注册表 + `lfsvc` 服务、macOS `locationd`、Linux `geoclue`），防止 Wi-Fi BSSID 定位泄露；隔离浏览器槽位默认写入 `geolocation=2`（全局拒绝网页定位）并清理 Claude 历史定位授权；**自动在 `~/.claude/settings.json` 写入 `permissions.deny` 隔离规则**，禁止 Claude Code 读取微信/QQ/钉钉/飞书/网盘数据、宿主浏览器配置、`.ssh`/`.aws` 与 `.ces-backups`；`~/.claude.json` 字段级擦除、**SHA-256 备份 + 回收站**一键还原 | `ces privacy audit`、`ces privacy apply`、`ces privacy isolate-dirs --apply`、`ces privacy disable-location --apply`、`ces clean --apply`、`ces restore` |
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
-| **6. 0–100 健康评分 + 脱敏探针 + 故障分诊** | 输出确定性 **0–100 综合健康分（A–F 等级）** 与对应平台修复命令；Clash 四维漂移对比（新增 **零提权 OS 内核 TUN 路由表实测**，直接抓出「YAML 写开启但内核 `utun`/TUN 实际掉线」，以及 **STUN 与直连规则顺序防泄露审计**）；并发 RFC 5389 STUN UDP 探针同时覆盖**海外与国内泄露金丝雀（`stun.qq.com`、`stun.miwifi.com`）**；本地 Web 面板明确区分离线分与联网实测分（`/api/doctor?probes=1` 一键刷新总分环）；脱敏 ASN/时区比对、语义级 Anthropic 边缘探测与 **401/403/429/529** 报错自动分诊 | `ces doctor --run-probes`、`ces probe`、`ces triage --code 403 --run-probes` |
-| **7. Clash 零重启热加固（统一标准）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed`；顶层锁死 Claude/Anthropic/Stripe/Cloudflare 走住宅出口，并在受信任国内/远控进程之后、所有网站/Geo `DIRECT` 规则之前锁死 `DOMAIN-KEYWORD,stun` 与 STUN/TURN 端口（`3478/3479/5349/19302/19305`）；**节点域名引导解析（`proxy-server-nameserver` / `default-nameserver`）内置中国大陆可达加密 DoH（`223.5.5.5` / `doh.pub` + `1.1.1.1` / `8.8.8.8`），彻底消除大陆宽带 DNS 死锁**，同时业务 `nameserver` 仍 100% 走海外代理加密 DoH 零泄露；检测到本地 geo 库自动补齐国内直连规则；**热重载后自动实测代理连通性，若断网立即自动还原备份并重载** | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
-| **8. 三端统一精准断网锁 + 本地 Web 控制台** | **一套统一标准覆盖 Windows / macOS / Linux**：Windows（`replicate-protection.ps1`）保持 `DefaultOutboundAction = Allow`，仅对 Claude/浏览器/Node/IDE 下发物理网卡 IPv4 `Block` + 全局 IPv6 阻断；**macOS `pf-guard.sh` 与 Linux `nft-guard.sh`（`v1.3.7`）**仅放行特权代理内核系统用户（`user root` / `meta skuid` 或 `--routing-mark`，校验 ≠ 桌面登录用户），**且生效后立即以普通桌面用户身份自动双探活（百度国内直连 + 代理出口），任一不通 6 秒内自动秒回滚绝不锁死整机**，同时保持公网 IPv6、物理网卡本地 DNS 53/853 与所有桌面进程断 TUN 即 100% 阻断防泄露；仅监听 `127.0.0.1` 的暗色 Web 面板与 AI Agent Skill | `scripts/windows/replicate-protection.ps1`、`scripts/macos/pf-guard.sh`、`scripts/linux/nft-guard.sh`、`ces ui --open` |
+| **6. 0–100 健康评分 + 脱敏探针 + 安全版区域/语言对齐** | 输出确定性 **0–100 综合健康分（A–F 等级）**；Clash 四维漂移对比（修复 Windows `route print -4` 默认/分半 TUN 路由识别，消除正常 TUN 误报，涵盖 STUN 与直连规则顺序防泄露审计）；补齐 Edge Profiles 与 Chrome `Local State` 语言审计，支持 `ces doctor --target-slot <槽位>` 智能免扣宿主日常浏览器中文分；新增安全版「方案 A」区域对齐（`ces align --locale en-US --apply`，仅改 `Culture` + `HomeLocation` 绝不改 `SystemLocale` 防国产软件乱码）与 `ces browser align-lang --apply`；SQLite `COALESCE` 空值修复 + `visited_links` 审计对齐；**401/403/429/529** 报错自动分诊 | `ces doctor --target-slot slot-a --run-probes`、`ces align --locale en-US --apply`、`ces browser align-lang --apply`、`ces probe`、`ces triage --code 403 --run-probes` |
+| **7. Clash 零重启热加固（100% 保留自定义国内直连）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed`；**默认 100% 保留用户原有安全的自定义国内软件 `PROCESS-NAME`（排在 Layer 3）与国内网站 `DOMAIN-SUFFIX`（排在 Layer 5）直连规则**，同时严禁一切浏览器、`WeChatAppEx`、Claude、AI IDE、Shell 与敏感/STUN/IP 检测域直连；顶层锁死 Claude/Anthropic/Stripe/Cloudflare 走住宅出口、Layer 4 锁死全局 QUIC 与 STUN；大陆可达加密引导 DoH 防 DNS 死锁；热重载后自动连通性自检与秒回滚 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
+| **8. 离线交互式 HTML 手册 + CC Cage 双引擎 + 侧栏插件（`v1.4.0`）** | **内置 `ces manual` 纯离线交互式 HTML 使用手册生成器**（零外链、7 大章节、本机状态自动填充、一键复制、目录搜索、深浅色、打印/PDF、0 明文 IP + `--portable` 脱敏分享，并在 `ces ui` 与 `replicate-protection.ps1` 中一键导出）；**CC Cage 双引擎融合（`ces cage detect/status/install-plan/sync-proxy/doctor/install-plugin`）+ 官方规范侧栏插件（`cage-plugin/claude-env-shield/`）**，Windows 防火墙自动豁免 Cage 进程防撞车；三端统一精准断网锁 | `ces manual --run-probes --open`、`ces cage detect`、`ces cage sync-proxy --apply`、`ces cage install-plugin --apply`、`ces doctor --mode cage`、`ces ui --open` |
 
 ---
 
@@ -62,6 +64,15 @@ ces doctor --skip-clash --skip-firewall
 
 # 启动零依赖本地可视化 Web 面板（仅限 127.0.0.1，只读安全）
 ces ui --open
+
+# 一键生成贴合本机状态的纯离线交互式 HTML 使用手册（含一键复制/搜索/PDF/0 明文 IP）
+ces manual --run-probes --open
+
+# 路径 C（可选 · CC Cage VM 双引擎模式）：探测 Cage、无明文同步节点链、安装侧栏插件、跨界体检
+ces cage detect
+ces cage sync-proxy --apply
+ces cage install-plugin --apply
+ces doctor --mode cage
 ```
 
 ### 3. 深度卸载、封号一键重建与会话瘦身
