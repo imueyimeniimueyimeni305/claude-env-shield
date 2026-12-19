@@ -1187,16 +1187,69 @@ def clean_claude_browser_site_data(
     }
 
 
+FF_LANG_MARKER_BEGIN = "// CES_BROWSER_LANG_BEGIN"
+FF_LANG_MARKER_END = "// CES_BROWSER_LANG_END"
+
+
+def _browser_family_for_key(bkey: str) -> str:
+    low = bkey.lower()
+    if low.startswith("ces-slot:"):
+        return "slots"
+    if low.startswith("chrome"):
+        return "chrome"
+    if low.startswith("chromium"):
+        return "chromium"
+    if low.startswith("edge"):
+        return "edge"
+    if low.startswith("brave"):
+        return "brave"
+    if low.startswith("vivaldi"):
+        return "vivaldi"
+    if low.startswith("opera"):
+        return "opera"
+    if low.startswith("arc"):
+        return "arc"
+    return low
+
+
+def _extract_firefox_pref_value(text: str, pref_name: str) -> Optional[str]:
+    import re
+
+    pattern = re.compile(rf'user_pref\(\s*"{re.escape(pref_name)}"\s*,\s*"([^"]*)"\s*\)\s*;')
+    matches = pattern.findall(text)
+    return matches[-1] if matches else None
+
+
+def _upsert_firefox_lang_block(existing: str, lang: str, lang_list_spaced: str) -> str:
+    block = (
+        f"{FF_LANG_MARKER_BEGIN}\n"
+        f'user_pref("intl.accept_languages", "{lang_list_spaced}");\n'
+        f'user_pref("intl.locale.requested", "{lang}");\n'
+        f"{FF_LANG_MARKER_END}\n"
+    )
+    if FF_LANG_MARKER_BEGIN in existing and FF_LANG_MARKER_END in existing:
+        head = existing.split(FF_LANG_MARKER_BEGIN, 1)[0]
+        tail = existing.split(FF_LANG_MARKER_END, 1)[1].lstrip("\r\n")
+        return head + block + tail
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    return existing + sep + block
+
+
 def align_browser_languages(
     *,
     lang: str = "en-US",
     browser: str = "all",
     apply: bool = False,
+    skip_running: bool = False,
     backup_root: Optional[Path] = None,
     home: Optional[Path] = None,
     platform_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Audit or align Accept-Language / selected_languages / Local State app_locale across Chrome and Edge profiles."""
+    """Audit or align Accept-Language, selected_languages, and UI app_locale across ALL installed browsers.
+
+    Covers Chrome (Stable/Beta/Canary), Edge (Stable/Beta/Canary), Firefox (standard/Snap/Flatpak via
+    managed user.js block), Brave, Vivaldi, Opera, Opera GX, Arc, Chromium, and all CES isolated slots.
+    """
     from .browser_sqlite import detect_running_browsers
 
     clean_lang = str(lang or "en-US").strip()
@@ -1204,24 +1257,33 @@ def align_browser_languages(
         raise ValueError(f"Invalid language tag: {lang!r}")
     base_lang = clean_lang.split("-")[0]
     lang_list = f"{clean_lang},{base_lang}" if base_lang and base_lang != clean_lang else clean_lang
+    ff_lang_list = f"{clean_lang}, {base_lang}" if base_lang and base_lang != clean_lang else clean_lang
 
-    target_browsers = ["chrome", "edge"] if browser == "all" else [browser.lower().strip()]
+    filter_key = (browser or "all").lower().strip()
+    want_all = filter_key == "all"
+
     paths = platform_paths(home=home, platform_name=platform_name)
-    root_map: Dict[str, List[Path]] = {
-        "chrome": list(paths.get("chrome_roots") or []),
-        "edge": list(paths.get("edge_roots") or []),
-    }
+    chromium_roots = [
+        (bname, root)
+        for bname, root in all_chromium_user_data_roots(home=home, platform_name=platform_name)
+        if not bname.startswith("electron:")
+        and (want_all or _browser_family_for_key(bname) == filter_key)
+    ]
+    want_firefox = want_all or filter_key == "firefox"
 
-    if apply and home is None:
-        running = detect_running_browsers()
-        active = [b for b in target_browsers if running.get(b)]
-        if active:
-            raise RuntimeError(
-                f"Close running browser(s) before aligning Preferences/Local State: {', '.join(active)}"
-            )
+    running_map: Dict[str, List[str]] = detect_running_browsers() if (apply and home is None) else {}
+
+    def _is_family_running(bkey: str) -> bool:
+        fam = _browser_family_for_key(bkey)
+        if fam == "slots":
+            return False
+        if fam == "chromium":
+            return bool(running_map.get("chrome"))
+        return bool(running_map.get(fam))
 
     candidates: List[Dict[str, Any]] = []
     updated: List[Dict[str, Any]] = []
+    skipped_running: List[str] = []
     tx: Optional[BackupTransaction] = None
 
     def _ensure_tx() -> BackupTransaction:
@@ -1230,74 +1292,153 @@ def align_browser_languages(
             tx = BackupTransaction(backup_root or ((home or Path.home()) / ".ces-backups"), label="ces-browser-lang")
         return tx
 
-    for bname in target_browsers:
-        for root in root_map.get(bname, []):
-            if not root.is_dir():
-                continue
-            ls_file = root / "Local State"
-            if ls_file.is_file():
-                try:
-                    ls_data = json.loads(ls_file.read_text(encoding="utf-8-sig"))
-                except Exception:
-                    ls_data = None
-                if isinstance(ls_data, dict):
-                    cur_app = str((ls_data.get("intl") or {}).get("app_locale") or "")
-                    needs = cur_app.lower() != clean_lang.lower()
-                    candidates.append(
-                        {
-                            "browser": bname,
-                            "profile": "Local State",
-                            "path": str(ls_file),
-                            "current_app_locale": cur_app or "(unset)",
-                            "target_lang": clean_lang,
-                            "needs_update": needs,
-                        }
-                    )
-                    if apply and needs:
-                        _ensure_tx().snapshot_copy(ls_file, scope="browser-lang", note=f"Pre-align {bname} Local State")
-                        intl_ls = ls_data.setdefault("intl", {})
-                        if isinstance(intl_ls, dict):
-                            intl_ls["app_locale"] = clean_lang
-                        atomic_write_text(ls_file, json.dumps(ls_data, ensure_ascii=False, indent=2) + "\n")
-                        updated.append({"browser": bname, "profile": "Local State", "path": str(ls_file)})
-
-            for sub in sorted(root.iterdir()):
-                if not sub.is_dir() or (sub.name != "Default" and not sub.name.startswith("Profile ")):
-                    continue
-                pref_file = sub / "Preferences"
-                if not pref_file.is_file():
-                    continue
-                try:
-                    prefs = json.loads(pref_file.read_text(encoding="utf-8-sig"))
-                except Exception:
-                    continue
-                if not isinstance(prefs, dict):
-                    continue
-                intl = prefs.get("intl") if isinstance(prefs.get("intl"), dict) else {}
-                cur_al = str(intl.get("accept_languages") or "")
-                cur_sl = str(intl.get("selected_languages") or "")
-                needs = cur_al != lang_list or cur_sl != lang_list
+    # 1. Inspect ALL Chromium browsers (Chrome, Edge, Brave, Vivaldi, Opera, Opera GX, Arc, Chromium, CES slots)
+    pending_running_families: set[str] = set()
+    chromium_work: List[Tuple[str, Path, str, str]] = []  # (bname, file_path, kind, profile_label)
+    for bname, root in chromium_roots:
+        if not root.is_dir():
+            continue
+        ls_file = root / "Local State"
+        if ls_file.is_file():
+            try:
+                ls_data = json.loads(ls_file.read_text(encoding="utf-8-sig"))
+            except Exception:
+                ls_data = None
+            if isinstance(ls_data, dict):
+                cur_app = str((ls_data.get("intl") or {}).get("app_locale") or "")
+                needs = cur_app.lower() != clean_lang.lower()
                 candidates.append(
                     {
                         "browser": bname,
-                        "profile": sub.name,
-                        "path": str(pref_file),
-                        "current_accept_languages": cur_al or "(default)",
-                        "current_selected_languages": cur_sl or "(default)",
-                        "target_languages": lang_list,
+                        "profile": "Local State",
+                        "path": str(ls_file),
+                        "current_app_locale": cur_app or "(unset)",
+                        "target_lang": clean_lang,
                         "needs_update": needs,
                     }
                 )
-                if apply and needs:
-                    _ensure_tx().snapshot_copy(
-                        pref_file, scope="browser-lang", note=f"Pre-align {bname} {sub.name} Preferences"
-                    )
-                    intl_w = prefs.setdefault("intl", {})
-                    if isinstance(intl_w, dict):
-                        intl_w["accept_languages"] = lang_list
-                        intl_w["selected_languages"] = lang_list
-                    atomic_write_text(pref_file, json.dumps(prefs, ensure_ascii=False, indent=2) + "\n")
-                    updated.append({"browser": bname, "profile": sub.name, "path": str(pref_file)})
+                if needs:
+                    chromium_work.append((bname, ls_file, "local_state", "Local State"))
+                    if _is_family_running(bname):
+                        pending_running_families.add(_browser_family_for_key(bname))
+
+        prof_dirs: List[Tuple[str, Path]] = []
+        for sub in sorted(root.iterdir()):
+            if sub.is_dir() and (sub.name in ("Default", "Guest Profile") or sub.name.startswith("Profile ")):
+                prof_dirs.append((sub.name, sub))
+        # Opera / Opera GX keep Preferences directly under root when no Default/ folder exists
+        if (root / "Preferences").is_file() and not any(d == root for _, d in prof_dirs):
+            prof_dirs.append(("Root", root))
+
+        for prof_name, pdir in prof_dirs:
+            pref_file = pdir / "Preferences"
+            if not pref_file.is_file():
+                continue
+            try:
+                prefs = json.loads(pref_file.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(prefs, dict):
+                continue
+            intl = prefs.get("intl") if isinstance(prefs.get("intl"), dict) else {}
+            cur_al = str(intl.get("accept_languages") or "")
+            cur_sl = str(intl.get("selected_languages") or "")
+            needs = cur_al != lang_list or cur_sl != lang_list
+            candidates.append(
+                {
+                    "browser": bname,
+                    "profile": prof_name,
+                    "path": str(pref_file),
+                    "current_accept_languages": cur_al or "(default)",
+                    "current_selected_languages": cur_sl or "(default)",
+                    "target_languages": lang_list,
+                    "needs_update": needs,
+                }
+            )
+            if needs:
+                chromium_work.append((bname, pref_file, "preferences", prof_name))
+                if _is_family_running(bname):
+                    pending_running_families.add(_browser_family_for_key(bname))
+
+    # 2. Inspect ALL Firefox profiles (prefs.js + user.js)
+    firefox_work: List[Tuple[Path, str]] = []
+    if want_firefox:
+        for ff_root in paths.get("firefox_roots") or []:
+            if not ff_root.is_dir():
+                continue
+            for sub in sorted(ff_root.iterdir()):
+                if not sub.is_dir():
+                    continue
+                prefs_js = sub / "prefs.js"
+                user_js = sub / "user.js"
+                if not prefs_js.is_file() and not user_js.is_file():
+                    continue
+                p_txt = prefs_js.read_text(encoding="utf-8", errors="ignore") if prefs_js.is_file() else ""
+                u_txt = user_js.read_text(encoding="utf-8", errors="ignore") if user_js.is_file() else ""
+                cur_al = _extract_firefox_pref_value(u_txt, "intl.accept_languages") or _extract_firefox_pref_value(p_txt, "intl.accept_languages") or ""
+                cur_req = _extract_firefox_pref_value(u_txt, "intl.locale.requested") or _extract_firefox_pref_value(p_txt, "intl.locale.requested") or ""
+                norm_al = cur_al.replace(" ", "").lower()
+                needs = (norm_al != lang_list.lower()) or (cur_req.lower() != clean_lang.lower())
+                candidates.append(
+                    {
+                        "browser": "firefox",
+                        "profile": sub.name,
+                        "path": str(user_js),
+                        "current_accept_languages": cur_al or "(follows OS)",
+                        "current_locale_requested": cur_req or "(follows OS)",
+                        "target_languages": ff_lang_list,
+                        "target_lang": clean_lang,
+                        "needs_update": needs,
+                    }
+                )
+                if needs:
+                    firefox_work.append((sub, sub.name))
+                    if _is_family_running("firefox"):
+                        pending_running_families.add("firefox")
+
+    if apply and pending_running_families and not skip_running:
+        raise RuntimeError(
+            "Close running browser(s) before aligning Preferences/Local State/user.js: "
+            + ", ".join(sorted(pending_running_families))
+            + " (or pass --skip-running to align all closed browsers now)."
+        )
+
+    if apply:
+        for bname, fpath, kind, prof_name in chromium_work:
+            if skip_running and _is_family_running(bname):
+                fam = _browser_family_for_key(bname)
+                if fam not in skipped_running:
+                    skipped_running.append(fam)
+                continue
+            try:
+                data = json.loads(fpath.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            _ensure_tx().snapshot_copy(fpath, scope="browser-lang", note=f"Pre-align {bname} {prof_name}")
+            intl_w = data.setdefault("intl", {})
+            if isinstance(intl_w, dict):
+                if kind == "local_state":
+                    intl_w["app_locale"] = clean_lang
+                else:
+                    intl_w["accept_languages"] = lang_list
+                    intl_w["selected_languages"] = lang_list
+            atomic_write_text(fpath, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            updated.append({"browser": bname, "profile": prof_name, "path": str(fpath)})
+
+        for pdir, prof_name in firefox_work:
+            if skip_running and _is_family_running("firefox"):
+                if "firefox" not in skipped_running:
+                    skipped_running.append("firefox")
+                continue
+            user_js = pdir / "user.js"
+            existing_u = user_js.read_text(encoding="utf-8", errors="ignore") if user_js.is_file() else ""
+            if user_js.is_file():
+                _ensure_tx().snapshot_copy(user_js, scope="browser-lang", note=f"Pre-align firefox {prof_name} user.js")
+            new_u = _upsert_firefox_lang_block(existing_u, clean_lang, ff_lang_list)
+            atomic_write_text(user_js, new_u)
+            updated.append({"browser": "firefox", "profile": prof_name, "path": str(user_js)})
 
     return {
         "mode": "apply" if apply else "dry-run",
@@ -1307,6 +1448,7 @@ def align_browser_languages(
         "inspected_count": len(candidates),
         "needs_update_count": sum(1 for c in candidates if c.get("needs_update")),
         "updated_count": len(updated),
+        "skipped_running_browsers": sorted(skipped_running),
         "candidates": candidates,
         "updated": updated,
         "backup_dir": str(tx.run_dir) if tx is not None else None,

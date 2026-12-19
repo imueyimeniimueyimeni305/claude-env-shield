@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.4.0."""
+"""Command-line interface for claude-env-shield v1.4.1."""
 
 from __future__ import annotations
 
@@ -273,12 +273,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_br_sql.add_argument("--no-trash", action="store_true")
     p_br_lang = br_sub.add_parser(
         "align-lang",
-        help="Audit or align Accept-Language / selected_languages / Local State app_locale across Chrome and Edge profiles.",
+        help="Audit or align language to English (or target BCP-47) across ALL browsers (Chrome, Edge, Firefox, Brave, Vivaldi, Opera, Arc, Chromium, CES slots).",
     )
     p_br_lang.add_argument("--lang", default="en-US", help="Target BCP-47 language tag (default: en-US).")
-    p_br_lang.add_argument("--browser", default="all", choices=["all", "chrome", "edge"], help="Target browser(s).")
+    p_br_lang.add_argument(
+        "--browser",
+        default="all",
+        choices=["all", "chrome", "edge", "firefox", "brave", "vivaldi", "opera", "arc", "chromium", "slots"],
+        help="Target browser family (default: all).",
+    )
+    p_br_lang.add_argument("--skip-running", action="store_true", help="Skip currently open browsers instead of failing, aligning all closed browsers immediately.")
     p_br_lang.add_argument("--backup-dir", default=str(Path.home() / ".ces-backups"))
-    p_br_lang.add_argument("--apply", action="store_true", help="Apply language alignment (browsers must be closed).")
+    p_br_lang.add_argument("--apply", action="store_true", help="Apply language alignment (browsers should be closed).")
 
     # ban-ledger, preflight hard gate, and post-ban reset-wizard
     p_br_rec = sub.add_parser("ban-record", help="Record a banned egress IP hash / browser / identity slot into redacted ban-ledger.json.")
@@ -852,6 +858,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     lang=args.lang,
                     browser=args.browser,
                     apply=args.apply,
+                    skip_running=args.skip_running,
                     backup_root=Path(args.backup_dir),
                 )
             )

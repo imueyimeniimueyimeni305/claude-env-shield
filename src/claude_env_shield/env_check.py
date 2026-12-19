@@ -6,10 +6,11 @@ import json
 import locale
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .align import inspect_claude_cli
 from .app_direct_learner import audit_conflicting_domestic_apps, audit_installed_domestic_apps
@@ -532,7 +533,9 @@ def inspect_browsers(
             if not sub.is_dir():
                 continue
             proxy_only_hits: List[str] = []
-            for fname in ("user.js", "prefs.js"):
+            ff_al = ""
+            ff_req = ""
+            for fname in ("prefs.js", "user.js"):
                 fpath = sub / fname
                 if not fpath.is_file():
                     continue
@@ -542,29 +545,54 @@ def inspect_browsers(
                     continue
                 if "media.peerconnection.ice.proxy_only" in txt and "true" in txt:
                     proxy_only_hits.append(fname)
+                m_al = re.findall(r'user_pref\(\s*"intl\.accept_languages"\s*,\s*"([^"]*)"\s*\)\s*;', txt)
+                if m_al:
+                    ff_al = m_al[-1]
+                m_req = re.findall(r'user_pref\(\s*"intl\.locale\.requested"\s*,\s*"([^"]*)"\s*\)\s*;', txt)
+                if m_req:
+                    ff_req = m_req[-1]
+            ff_has_zh = ("zh" in ff_al.lower()) or ("zh" in ff_req.lower())
+            ff_explicit_en = ff_al.lower().startswith("en") and ff_req.lower().startswith("en")
             firefox_summary["profiles"].append(
                 {
                     "profile": sub.name,
                     "webrtc_proxy_only_true_in": proxy_only_hits,
+                    "accept_languages": ff_al or "(follows OS)",
+                    "locale_requested": ff_req or "(follows OS)",
+                    "has_zh": ff_has_zh,
+                    "explicit_english_aligned": ff_explicit_en,
                 }
             )
 
     edge_summary: Dict[str, Any] = {"found": False, "app_locale": None, "profiles": []}
-    for root in paths.get("edge_roots") or []:
+    other_chromium: Dict[str, Dict[str, Any]] = {}
+    from .browser_ops import all_chromium_user_data_roots
+
+    for bkey, root in all_chromium_user_data_roots(home=home, platform_name=platform_name):
+        if bkey.startswith("electron:") or bkey.startswith("ces-slot:") or bkey == "chrome":
+            continue
         if not root.is_dir():
             continue
-        edge_summary["found"] = True
+        if bkey == "edge":
+            target_sum = edge_summary
+        else:
+            target_sum = other_chromium.setdefault(bkey, {"found": False, "app_locale": None, "profiles": []})
+        target_sum["found"] = True
         local_state = root / "Local State"
         if local_state.is_file():
             try:
                 ls = json.loads(local_state.read_text(encoding="utf-8-sig"))
-                edge_summary["app_locale"] = (ls.get("intl") or {}).get("app_locale")
+                target_sum["app_locale"] = (ls.get("intl") or {}).get("app_locale")
             except Exception:
                 pass
+        pdirs: List[Tuple[str, Path]] = []
         for sub in sorted(root.iterdir()):
-            if not sub.is_dir() or (sub.name != "Default" and not sub.name.startswith("Profile ")):
-                continue
-            pref_file = sub / "Preferences"
+            if sub.is_dir() and (sub.name in ("Default", "Guest Profile") or sub.name.startswith("Profile ")):
+                pdirs.append((sub.name, sub))
+        if (root / "Preferences").is_file() and not any(d == root for _, d in pdirs):
+            pdirs.append(("Root", root))
+        for pname, pdir in pdirs:
+            pref_file = pdir / "Preferences"
             if not pref_file.is_file():
                 continue
             try:
@@ -576,9 +604,9 @@ def inspect_browsers(
             selected_lang = str(intl.get("selected_languages") or "")
             geo_info = _extract_chromium_geolocation(prefs)
             webrtc_info = _extract_chromium_webrtc(prefs)
-            edge_summary["profiles"].append(
+            target_sum["profiles"].append(
                 {
-                    "profile": sub.name,
+                    "profile": pname,
                     "accept_languages": accept_lang or "(default)",
                     "selected_languages": selected_lang,
                     "has_zh": ("zh" in accept_lang.lower()) or ("zh" in selected_lang.lower()),
@@ -605,7 +633,13 @@ def inspect_browsers(
             except Exception:
                 pass
 
-    return {"chrome": chrome_summary, "edge": edge_summary, "firefox": firefox_summary, "target_slot": slot_summary}
+    return {
+        "chrome": chrome_summary,
+        "edge": edge_summary,
+        "firefox": firefox_summary,
+        "other_chromium": other_chromium,
+        "target_slot": slot_summary,
+    }
 
 
 def compute_health_score(deductions: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -924,7 +958,26 @@ def run_doctor(
             )
 
     zh_chrome = [p["profile"] for p in browsers["chrome"]["profiles"] if p.get("has_zh")]
-    zh_edge = [p["profile"] for p in (browsers.get("edge") or {}).get("profiles", []) if p.get("has_zh")]
+    if "zh" in str((browsers.get("chrome") or {}).get("app_locale") or "").lower() and "Local State" not in zh_chrome:
+        zh_chrome.append("Local State")
+
+    other_non_en: List[str] = []
+    edge_data = browsers.get("edge") or {}
+    if "zh" in str(edge_data.get("app_locale") or "").lower():
+        other_non_en.append("edge:Local State")
+    for ep in edge_data.get("profiles") or []:
+        if ep.get("has_zh"):
+            other_non_en.append(f"edge:{ep.get('profile')}")
+    for ob_name, ob_data in sorted((browsers.get("other_chromium") or {}).items()):
+        if "zh" in str(ob_data.get("app_locale") or "").lower():
+            other_non_en.append(f"{ob_name}:Local State")
+        for op in ob_data.get("profiles") or []:
+            if op.get("has_zh"):
+                other_non_en.append(f"{ob_name}:{op.get('profile')}")
+    for fp in (browsers.get("firefox") or {}).get("profiles") or []:
+        if fp.get("has_zh"):
+            other_non_en.append(f"firefox:{fp.get('profile')}")
+
     tslot = browsers.get("target_slot")
     clean_isolated_slot = isinstance(tslot, dict) and bool(tslot.get("exists")) and not tslot.get("has_zh")
     early_notes: List[str] = []
@@ -932,21 +985,29 @@ def run_doctor(
     if zh_chrome and (not eff_lang or not eff_lang.lower().startswith("zh")):
         if clean_isolated_slot:
             early_notes.append(
-                f"Host daily Chrome profile(s) ({', '.join(zh_chrome)}) include Chinese Accept-Language, "
+                f"Host daily Chrome ({', '.join(zh_chrome)}) includes Chinese locale, "
                 f"but isolated slot '{tslot.get('slot')}' is clean — zero score penalty."
             )
         else:
             penalize(
                 "chrome_profiles_with_zh_language",
                 6,
-                f"{len(zh_chrome)} Chrome profile(s) include Chinese in Accept-Language ({', '.join(zh_chrome)}).",
-                "Run `ces browser align-lang --lang en-US --apply` or launch an isolated slot with `ces browser launch --slot <name>`.",
+                f"Chrome ({', '.join(zh_chrome)}) includes Chinese in Accept-Language or Local State.",
+                "Close browsers and run `ces browser align-lang --lang en-US --apply` to align ALL browsers to English.",
             )
-    if zh_edge and (not eff_lang or not eff_lang.lower().startswith("zh")):
-        early_notes.append(
-            f"Host Edge profile(s) ({', '.join(zh_edge)}) include Chinese Accept-Language; "
-            "align with `ces browser align-lang --browser edge --lang en-US --apply` if you use Edge for Claude."
-        )
+    if other_non_en and (not eff_lang or not eff_lang.lower().startswith("zh")):
+        if clean_isolated_slot:
+            early_notes.append(
+                f"Other host browser(s) ({', '.join(other_non_en[:6])}) include Chinese locale; "
+                "run `ces browser align-lang --lang en-US --apply` to align ALL browsers to English."
+            )
+        else:
+            penalize(
+                "other_browsers_with_zh_language",
+                6,
+                f"{len(other_non_en)} non-Chrome browser profile(s)/Local State include Chinese locale ({', '.join(other_non_en[:6])}).",
+                "Close browsers and run `ces browser align-lang --lang en-US --apply` to align ALL browsers (Chrome, Edge, Firefox, Brave, Vivaldi, Opera, Arc) to English.",
+            )
     if isinstance(tslot, dict) and tslot.get("has_zh") and (not eff_lang or not eff_lang.lower().startswith("zh")):
         target_lang_hint = eff_lang or "en-US"
         penalize(

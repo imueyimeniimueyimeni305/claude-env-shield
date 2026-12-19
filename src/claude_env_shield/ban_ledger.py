@@ -725,8 +725,8 @@ def run_preflight_gate(
             elif finding_code not in blockers:
                 blockers.append(finding_code)
             continue
-        # Only demote host Chrome Chinese warning when an isolated target slot is being validated
-        if finding_code == "chrome_profiles_with_zh_language":
+        # Only demote host browser Chinese warnings when an isolated target slot is being validated
+        if finding_code in ("chrome_profiles_with_zh_language", "other_browsers_with_zh_language"):
             if target_browser_slot:
                 if finding_code not in warnings:
                     warnings.append(finding_code)

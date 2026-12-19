@@ -1,7 +1,7 @@
 {
   "name": "claude-env-shield",
   "displayName": "Claude Env Shield",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Local host hygiene audit, ban-ledger IP collision check, 0-100 health score, and offline HTML manual export.",
   "icon": "icon.svg",
   "engines": {

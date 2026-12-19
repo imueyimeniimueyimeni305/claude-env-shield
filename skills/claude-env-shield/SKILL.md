@@ -3,7 +3,7 @@ name: claude-env-shield
 description: All-in-one local environment audit, auto-discovered proxy/Clash config, backup-first residue cleanup, multi-slot identity switching, isolated browser launcher, 0-100 health scoring, 401/403/429/529 triage, and cross-platform fail-closed egress guard for Claude & Claude Code.
 ---
 
-# claude-env-shield Agent Skill (v1.4.0)
+# claude-env-shield Agent Skill (v1.4.1)
 
 You are operating the `claude-env-shield` (`ces`) toolkit to help a user audit, clean, align, isolate, or harden their environment for Claude / Claude Code.
 

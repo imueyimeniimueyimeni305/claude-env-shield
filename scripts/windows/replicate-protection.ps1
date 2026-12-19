@@ -45,6 +45,8 @@ param(
 
     [int]$TargetGeoId = 0,
 
+    [string]$TargetBrowserLang = 'en-US',
+
     [string]$AppDirectPresets = '',
 
     [string[]]$ExtraAppDirectExes = @(),
@@ -88,6 +90,8 @@ param(
     [switch]$AutoCommit,
 
     [switch]$KeepLocationServices,
+
+    [switch]$SkipBrowserLangAlign,
 
     [switch]$AutoIncludeDetectedDomesticApps
 )
@@ -410,6 +414,21 @@ if ($ProxyUrl -and $ProxyUrl -ne 'direct') {
     $privArgs += @('--proxy-url', $ProxyUrl)
 }
 Invoke-Checked $PythonExe $privArgs 'Applying Claude Code privacy, directory isolation (permissions.deny) & dedicated proxy settings'
+
+if (-not $SkipBrowserLangAlign -and $TargetBrowserLang) {
+    Write-Host ('[CES] Aligning ALL installed browsers (Chrome/Edge/Firefox/Brave/Vivaldi/Opera/Arc/slots) to ' + $TargetBrowserLang + ' ...') -ForegroundColor Cyan
+    $brLangRaw = & $PythonExe -m claude_env_shield browser align-lang --lang $TargetBrowserLang --browser all --skip-running --apply
+    if ($LASTEXITCODE -eq 0 -and $brLangRaw) {
+        try {
+            $brLangObj = ($brLangRaw -join "`n") | ConvertFrom-Json
+            Write-Host ('[CES] Browser language alignment updated ' + $brLangObj.updated_count + ' config file(s).') -ForegroundColor Green
+            $skippedBr = @($brLangObj.skipped_running_browsers)
+            if ($skippedBr.Count -gt 0) {
+                Write-Warning ('Running browser(s) skipped during English alignment (' + ($skippedBr -join ', ') + '). Close them and run: ces browser align-lang --lang ' + $TargetBrowserLang + ' --apply')
+            }
+        } catch { }
+    }
+}
 
 # Step 5: Apply IPv6 block + Unified Claude-Scoped IPv4 physical-NIC block (DefaultOutboundAction=Allow!)
 if (-not $SkipFirewall) {
