@@ -16,6 +16,7 @@ import copy
 import ipaddress
 import json
 from pathlib import Path
+import re
 import socket
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -453,6 +454,19 @@ def _insert_missing_cn_direct_rules(
     return out + to_add
 
 
+def _tighten_dns_listen(raw_listen: Any, *, allow_lan: bool = False) -> str:
+    """Bind Clash/Mihomo DNS listener to 127.0.0.1 when allow-lan is disabled (prevents LAN port 1053 exposure)."""
+    s = str(raw_listen or "").strip()
+    if not s:
+        return "0.0.0.0:1053" if allow_lan else "127.0.0.1:1053"
+    if allow_lan:
+        return s
+    m = re.match(r"^(?:0\.0\.0\.0|\[::\]|::|):(\d+)$", s)
+    if m:
+        return f"127.0.0.1:{m.group(1)}"
+    return s
+
+
 def harden_clash_config(
     cfg: Dict[str, Any],
     *,
@@ -698,7 +712,7 @@ def harden_clash_config(
             eff_doh_group = residential_group
         pinned = [f"{url}#{eff_doh_group}" if eff_doh_group else url for url in doh_servers]
         dns["enable"] = True
-        dns["listen"] = dns.get("listen") or "0.0.0.0:1053"
+        dns["listen"] = _tighten_dns_listen(dns.get("listen"), allow_lan=bool(out.get("allow-lan")))
         dns["enhanced-mode"] = "fake-ip"
         dns["fake-ip-range"] = dns.get("fake-ip-range") or "198.18.0.1/16"
         dns["fake-ip-filter-mode"] = "blacklist"
@@ -763,7 +777,7 @@ def harden_clash_dns_config_yaml(
     """Harden Clash Verge Rev's standalone `dns_config.yaml` (eliminates ipv6: true & fake-ip-range6 override drift)."""
     out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
     out["enable"] = True
-    out["listen"] = out.get("listen") or "0.0.0.0:1053"
+    out["listen"] = _tighten_dns_listen(out.get("listen"), allow_lan=False)
     out["enhanced-mode"] = "fake-ip"
     out["fake-ip-range"] = out.get("fake-ip-range") or "198.18.0.1/16"
     out["fake-ip-filter-mode"] = "blacklist"

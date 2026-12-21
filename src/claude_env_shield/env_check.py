@@ -232,6 +232,23 @@ def _parse_windows_fw_rule_value(raw_val: str) -> Dict[str, List[str]]:
     return fields
 
 
+def _rule_profiles_cover_public(profile_values: Sequence[str]) -> bool:
+    """Return True if a Windows Firewall rule's Profile list covers Public (omitted Profile means ALL profiles)."""
+    vals = [str(v).strip().lower() for v in profile_values if str(v).strip()]
+    if not vals:
+        return True
+    return any("public" in v or "any" in v for v in vals)
+
+
+def _is_broad_inbound_rule_fields(fields: Dict[str, List[str]]) -> bool:
+    """Return True if a Windows Firewall registry inbound rule imposes no LocalAddress or RemoteAddress restriction."""
+    local_vals = list(fields.get("la4") or ()) + list(fields.get("la6") or ())
+    remote_vals = list(fields.get("ra4") or ()) + list(fields.get("ra6") or ())
+    has_local = any(str(v).strip().lower() not in ("", "any", "*") for v in local_vals)
+    has_remote = any(str(v).strip().lower() not in ("", "any", "*") for v in remote_vals)
+    return not has_local and not has_remote
+
+
 def _inspect_windows_firewall_registry_non_admin(
     *, ipv6_rule_name: str = "CES-Block-Public-IPv6-Direct"
 ) -> Dict[str, Any]:
@@ -270,6 +287,7 @@ def _inspect_windows_firewall_registry_non_admin(
     legacy_no_bypass = False
     guarded_programs_set: set[str] = set()
     tun_mixed_inbound_allowed = False
+    broad_core_inbound_rules: List[str] = []
 
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{base}\\FirewallRules") as rk:
@@ -283,12 +301,20 @@ def _inspect_windows_firewall_registry_non_admin(
                 is_in = any(v.upper() == "IN" for v in fields.get("dir", ()))
                 is_allow = any(v.upper() == "ALLOW" for v in fields.get("action", ()))
                 if is_in and is_allow:
-                    if rname == "CES-Allow-Mihomo-TUN-Mixed-Inbound":
+                    protos = [p.strip().upper() for p in fields.get("protocol", ())]
+                    covers_tcp = (not protos) or any(p in ("6", "TCP", "ANY") for p in protos)
+                    covers_public = _rule_profiles_cover_public(fields.get("profile", ()))
+                    if rname == "CES-Allow-Mihomo-TUN-Mixed-Inbound" and covers_public:
                         tun_mixed_inbound_allowed = True
                     else:
                         for app_val in fields.get("app", ()):
                             if re.search(r"(?i)(verge-mihomo|mihomo|flclashcore)[^\\]*\.exe$", app_val):
-                                tun_mixed_inbound_allowed = True
+                                if covers_public and covers_tcp:
+                                    tun_mixed_inbound_allowed = True
+                                if _is_broad_inbound_rule_fields(fields):
+                                    disp = (fields.get("name") or [rname])[0]
+                                    prof_lbl = ",".join(fields.get("profile") or ["Any"])
+                                    broad_core_inbound_rules.append(f"{disp} ({prof_lbl})")
                                 break
                 is_out = any(v.upper() == "OUT" for v in fields.get("dir", ()))
                 is_block = any(v.upper() == "BLOCK" for v in fields.get("action", ()))
@@ -327,6 +353,7 @@ def _inspect_windows_firewall_registry_non_admin(
         "claude_guard_active": claude_guard_active,
         "guarded_programs": sorted(guarded_programs_set),
         "tun_mixed_inbound_allowed": tun_mixed_inbound_allowed,
+        "broad_core_inbound_rules": sorted(set(broad_core_inbound_rules)),
         "ipv4_default_outbound_block": legacy_def_block,
         "ces_ipv4_physical_nobypass_active": legacy_no_bypass,
         "ipv4_claude_isolation_active": claude_guard_active or legacy_active,
@@ -366,12 +393,20 @@ def inspect_windows_firewall_guard(
                 "  if ($af -and $af.Program -and $af.Program -ne 'Any') { $guardedProgs += [string]$af.Program } "
                 "}; "
                 "$tunIn = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-Allow-Mihomo-TUN-Mixed-Inbound' -ErrorAction SilentlyContinue; "
-                "$tunInOk = [bool]($tunIn -and $tunIn.Enabled -eq 'True' -and $tunIn.Action -eq 'Allow' -and $tunIn.Direction -eq 'Inbound'); "
-                "if (-not $tunInOk) { "
-                "  $coreAfs = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\\\]*\\.exe$' }); "
-                "  foreach ($caf in $coreAfs) { "
-                "    $cr = Get-NetFirewallRule -PolicyStore ActiveStore -AssociatedNetFirewallApplicationFilter $caf -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Select-Object -First 1; "
-                "    if ($cr) { $tunInOk = $true; break } "
+                "$tunInOk = [bool]($tunIn -and $tunIn.Enabled -eq 'True' -and $tunIn.Action -eq 'Allow' -and $tunIn.Direction -eq 'Inbound' -and ([string]$tunIn.Profile -match 'Any|Public')); "
+                "$broadCoreIn = @(); "
+                "$coreAfs = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\\\]*\\.exe$' }); "
+                "foreach ($caf in $coreAfs) { "
+                "  $cr = Get-NetFirewallRule -PolicyStore ActiveStore -AssociatedNetFirewallApplicationFilter $caf -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Select-Object -First 1; "
+                "  if (-not $cr) { continue } "
+                "  $pf = Get-NetFirewallPortFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
+                "  $coversTcp = (-not $pf -or [string]$pf.Protocol -match '^(TCP|Any|6)$'); "
+                "  if (-not $tunInOk -and $coversTcp -and ([string]$cr.Profile -match 'Any|Public')) { $tunInOk = $true } "
+                "  if ($cr.Name -ne 'CES-Allow-Mihomo-TUN-Mixed-Inbound') { "
+                "    $adf = Get-NetFirewallAddressFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
+                "    $la = if ($adf) { (@($adf.LocalAddress) -join ',') } else { 'Any' }; "
+                "    $ra = if ($adf) { (@($adf.RemoteAddress) -join ',') } else { 'Any' }; "
+                "    if ($la -eq 'Any' -and $ra -eq 'Any') { $broadCoreIn += ([string]$cr.DisplayName + ' (' + [string]$cr.Profile + ')') } "
                 "  } "
                 "}; "
                 "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
@@ -386,6 +421,7 @@ def inspect_windows_firewall_guard(
                 "  claude_guard_active = $claudeGuardActive;"
                 "  guarded_programs = @($guardedProgs | Sort-Object -Unique);"
                 "  tun_mixed_inbound_allowed = $tunInOk;"
+                "  broad_core_inbound_rules = @($broadCoreIn | Sort-Object -Unique);"
                 "  ipv4_default_outbound_block = $legacyDefBlock;"
                 "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
                 "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
@@ -1489,6 +1525,13 @@ def run_doctor(
             drift_fix = "Re-synthesize/reload your Clash/Mihomo config (e.g. `ces clash-harden --apply`) and verify with `ces doctor`."
         penalize(f"clash:{drift}", pts, drift_summary, drift_fix)
 
+    rt_f_all = clash_info.get("runtime_file") or {}
+    if rt_f_all.get("dns_listen_wildcard") and not rt_f_all.get("allow_lan"):
+        extra_notes.append(
+            f"Clash dns.listen is bound to wildcard '{rt_f_all.get('dns_listen')}' while allow-lan is false, which can expose DNS port 1053 on LAN interfaces. "
+            "Re-run `ces clash-harden --apply` (v1.4.3+) to bind dns.listen strictly to 127.0.0.1:1053."
+        )
+
     fw_guard: Optional[Dict[str, Any]] = {"skipped": True} if skip_firewall else None
     if not skip_firewall:
         if fw_guard_override is not None:
@@ -1562,8 +1605,14 @@ def run_doctor(
                     and fw_guard.get("tun_mixed_inbound_allowed") is False
                 ):
                     extra_notes.append(
-                        "Windows Clash TUN uses stack=mixed/system, but no inbound TCP allow rule for Mihomo (CES-Allow-Mihomo-TUN-Mixed-Inbound) was detected; "
+                        "Windows Clash TUN uses stack=mixed/system, but no Public/Any-profile inbound TCP allow rule for Mihomo (CES-Allow-Mihomo-TUN-Mixed-Inbound) was detected; "
                         "Windows Public profile may drop local TUN TCP (WFP Event 5157) causing timeouts. Run `ipv4-guard.ps1 -Mode sync-interfaces` as Administrator."
+                    )
+                broad_in = fw_guard.get("broad_core_inbound_rules") or []
+                if broad_in and not rt_f.get("allow_lan"):
+                    extra_notes.append(
+                        f"Pre-existing broad Windows Firewall inbound allow rule(s) detected for proxy core ({', '.join(broad_in[:4])}; LocalAddress=Any, RemoteAddress=Any). "
+                        "If LAN sharing is not required, disable those broad rules (keeping scoped CES-Allow-Mihomo-TUN-Mixed-Inbound) and bind dns.listen to 127.0.0.1:1053."
                     )
             fw_actively_enforced = v6_ok and v4_iso_ok
         elif plat == "darwin":

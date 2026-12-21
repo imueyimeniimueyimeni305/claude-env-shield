@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.4.2）
+# claude-env-shield（中文说明 · v1.4.3）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -17,7 +17,7 @@
 
 ---
 
-## `v1.4.2` 全景能力矩阵
+## `v1.4.3` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -28,7 +28,7 @@
 | **5. 多号槽位 + 原生隔离浏览器 + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome/Edge** 的独立资料夹（非 TUN 代理模式下自动开启 WebRTC 防非代理 UDP 保护）；定向清理仅限 `claude.ai`/`anthropic.com` 的浏览器站点存储（不误伤其他网站登录态）；按项目统计 `~/.claude/projects` 体积与旧 UUID 标记并按天数/大小选择性瘦身 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser clean-sites --apply`、`ces sessions list`、`ces sessions prune --older-than-days 30 --apply` |
 | **6. 0–100 健康评分 + 活体 TUN/防火墙逐程序与 LPE 审计** | 输出确定性 **0–100 综合健康分（A–F 等级）**；Clash 四维漂移对比（新增 Windows `Find-NetRoute` + `Get-NetNeighbor` 实时 TUN 选路与 `Unreachable`/`Dead`/`Probe` 检测，识别 WFP 5157 `mixed` 栈入站丢包，涵盖 STUN 与直连顺序审计）；**Windows IPv4 防火墙逐程序真实覆盖核验**（彻底消除“先布防火墙后装 `claude.exe` 却打 100 分”假绿）+ **SYSTEM 计划任务三层 ACL 提权（LPE）审计**；非官方 `ANTHROPIC_BASE_URL` 0 分透明提醒；**全浏览器英文强制对齐（Chrome/Edge/Firefox/Brave/Vivaldi/Opera/Arc/隔离槽位）** + 安全版方案 A 区域对齐 + **401/403/429/529** 报错分诊 | `ces browser align-lang --lang en-US --apply`、`ces doctor --target-slot slot-a --run-probes`、`ces align --locale en-US --apply`、`ces probe`、`ces triage --code 403 --run-probes` |
 | **7. Clash 零重启热加固（100% 保留自定义国内直连）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed`；**默认 100% 保留用户原有安全的自定义国内软件 `PROCESS-NAME`（排在 Layer 3）与国内网站 `DOMAIN-SUFFIX`（排在 Layer 5）直连规则**，同时严禁一切浏览器、`WeChatAppEx`、Claude、AI IDE、Shell 与敏感/STUN/IP 检测域直连；顶层锁死 Claude/Anthropic/Stripe/Cloudflare 走住宅出口、Layer 4 锁死全局 QUIC 与 STUN；大陆可达加密引导 DoH 防 DNS 死锁；热重载后自动连通性自检与秒回滚 | `ces clash-harden --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
-| **8. 统一断网锁 + 离线 HTML 手册 + CC Cage 双引擎（`v1.4.2`）** | **Windows 防火墙全面加固**：托管 `SYSTEM` 任务至三层跨语言 SID 锁权目录 `%ProgramData%\ClaudeEnvShield\scripts\`（彻底清除父目录 `Authenticated Users:(M)` 提权隐患）；自动创建仅限本机回环的 `CES-Allow-Mihomo-TUN-Mixed-Inbound` 入站放行 + 关闭 Meta NUD + 补齐 `198.18.0.0/15` 路由根治 WFP 5157 TCP 超时；扩展覆盖 `claude.exe` / `T3 Code` / `Codex` 并保留自定义 `NO_PROXY`；自动豁免 CC Cage 进程；**内置 `ces manual` 离线交互式 HTML 使用手册（区分日常 `--skip-residue-check` 与换号零残留体检）**；**CC Cage 双引擎 + 侧栏插件** | `ces manual --run-probes --open`、`ces cage detect`、`ces cage sync-proxy --apply`、`ces cage install-plugin --apply`、`ces doctor --mode cage`、`ces ui --open` |
+| **8. 统一断网锁 + 离线 HTML 手册 + CC Cage 双引擎（`v1.4.3`）** | **Windows 防火墙全面加固**：托管 `SYSTEM` 任务至三层跨语言 SID 锁权目录 `%ProgramData%\ClaudeEnvShield\scripts\`（彻底清除父目录 `Authenticated Users:(M)` 提权隐患）；自动创建仅限本机回环的 `CES-Allow-Mihomo-TUN-Mixed-Inbound` 入站放行（严格核查 `Public` Profile 并告警旧有宽泛 `Any/Any` 入站规则）；冷重启自动等待 `Meta` 就绪（`-WaitForTunSeconds 60`）并用 `Find-NetRoute` 后置实证验收 `198.18.0.0/15`（保持默认 NUD、零静默假绿）；非 `allow-lan` 场景自动将 `dns.listen` 锁死为 `127.0.0.1:1053` 防 1053 端口局域网暴露；扩展覆盖 `claude.exe` / `T3 Code` / `Codex` 并保留自定义 `NO_PROXY`；自动豁免 CC Cage 进程；**离线 HTML 使用手册 + CC Cage 双引擎 + 侧栏插件** | `ces manual --run-probes --open`、`ces cage detect`、`ces cage sync-proxy --apply`、`ces cage install-plugin --apply`、`ces doctor --mode cage`、`ces ui --open` |
 
 ---
 

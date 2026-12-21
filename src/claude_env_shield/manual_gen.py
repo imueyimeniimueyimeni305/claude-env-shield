@@ -334,7 +334,7 @@ def generate_manual_html(
           </details>
           <details>
             <summary>Windows 上 Clash 开启 TUN（<code>stack: mixed</code>）后出现 <code>198.18.x.x</code> 超时或 Meta 路由 <code>Dead/Probe</code>？</summary>
-            <p>Windows 默认将 <code>Meta</code> Wintun 虚拟网卡划入 <code>Public</code> 防火墙配置（默认入站拒绝），可能直接丢弃 <code>verge-mihomo.exe</code> 在 <code>mixed</code> 栈下的本机 TUN TCP 入站包（WFP Event ID 5157），导致死网关检测把 <code>198.18.0.2</code> 标为 <code>Unreachable</code>。<strong>解法</strong>：管理员运行 <code>v1.4.2+</code> 的 <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield"</code>（自动放行仅限 <code>198.18.0.0/15 -&gt; 198.18.0.1</code> 的本机 TUN 入站规则、关闭 Meta NUD 并补齐 <code>198.18.0.0/15</code> 路由），再在 Clash 中开关一次 TUN 重建虚拟网卡即可。</p>
+            <p>Windows 默认将 <code>Meta</code> Wintun 虚拟网卡划入 <code>Public</code> 防火墙配置（默认入站拒绝），可能直接丢弃 <code>verge-mihomo.exe</code> 在 <code>mixed</code> 栈下的本机 TUN TCP 入站包（WFP Event ID 5157），导致死网关检测把 <code>198.18.0.2</code> 标为 <code>Unreachable</code>。<strong>解法</strong>：管理员运行 <code>v1.4.3+</code> 的 <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield" -WaitForTunSeconds 60</code>（自动放行仅限 <code>198.18.0.0/15 -&gt; 198.18.0.1</code> 的本机 TUN 入站规则、等待 Meta 就绪并补齐后置校验 <code>198.18.0.0/15</code> 路由；同时用 <code>ces clash-harden --apply</code> 将 <code>dns.listen</code> 锁死为 <code>127.0.0.1:1053</code>），再在 Clash 中开关一次 TUN 重建虚拟网卡即可。</p>
           </details>
           <details>
             <summary>为什么 TCP-only 节点的 STUN UDP 探针显示超时，但得分仍是 100？</summary>
@@ -455,7 +455,7 @@ def generate_manual_html(
           </details>
           <details>
             <summary>Windows Clash TUN (<code>stack: mixed</code>) shows <code>198.18.x.x</code> timeouts or Meta route <code>Dead/Probe</code></summary>
-            <p>Windows classifies the <code>Meta</code> Wintun adapter under the <code>Public</code> firewall profile (default inbound Block), which can drop Mihomo's local TUN TCP packets (WFP Event ID 5157) and trigger NUD dead-gateway failover. Run <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield"</code> as Administrator (creates scoped local-only <code>CES-Allow-Mihomo-TUN-Mixed-Inbound</code>, disables Meta NUD, and adds the <code>198.18.0.0/15</code> route), then toggle Clash TUN Off -&gt; On once.</p>
+            <p>Windows classifies the <code>Meta</code> Wintun adapter under the <code>Public</code> firewall profile (default inbound Block), which can drop Mihomo's local TUN TCP packets (WFP Event ID 5157) and trigger NUD dead-gateway failover. Run <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield" -WaitForTunSeconds 60</code> as Administrator (creates scoped local-only <code>CES-Allow-Mihomo-TUN-Mixed-Inbound</code>, waits for TUN Up, and adds + post-verifies the <code>198.18.0.0/15</code> route via <code>Find-NetRoute</code>; run <code>ces clash-harden --apply</code> to bind <code>dns.listen</code> to <code>127.0.0.1:1053</code>), then toggle Clash TUN Off -&gt; On once.</p>
           </details>
           <details>
             <summary>Windows Clash TUN conflicts with CC Cage TCP proxy nodes</summary>

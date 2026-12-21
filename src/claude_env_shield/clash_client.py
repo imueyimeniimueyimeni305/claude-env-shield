@@ -881,11 +881,16 @@ def inspect_clash_runtime_state(
                 listener_ports.append(int(item["port"]))
             except (TypeError, ValueError):
                 continue
+    raw_dns_listen = str(rt_dns.get("listen") or "").strip()
+    dns_listen_wildcard = bool(re.match(r"^(?:0\.0\.0\.0|\[::\]|::|):(\d+)$", raw_dns_listen))
     result["runtime_file"] = {
+        "allow_lan": bool(rt_cfg.get("allow-lan", False)),
         "tun_enable": bool(rt_tun.get("enable")),
         "tun_auto_route": bool(rt_tun.get("auto-route")),
         "tun_stack": str(rt_tun.get("stack") or "").strip().lower() or None,
         "dns_enable": bool(rt_dns.get("enable", False)),
+        "dns_listen": raw_dns_listen or None,
+        "dns_listen_wildcard": dns_listen_wildcard,
         "dns_ipv6": bool(rt_dns.get("ipv6", False)),
         "dns_nameserver_count": len(dns_nameservers),
         "dns_has_unpinned_or_plaintext": has_unpinned_dns,

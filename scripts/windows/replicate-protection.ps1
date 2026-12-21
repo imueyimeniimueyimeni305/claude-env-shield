@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.4.2).
+  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.4.3).
 
 .DESCRIPTION
   Deploys ONE unified, zero-friction, fail-closed standard for any Windows PC
@@ -544,11 +544,12 @@ if (-not $SkipFirewall) {
     }
 
     # Register lightweight SYSTEM boot/logon sync task pointing ONLY to the ACL-locked ProgramData script
+    # Uses -WaitForTunSeconds 60 so cold reboots wait cleanly for late-starting Clash TUN adapters before verifying routes.
     $syncTaskName = 'CES-Sync-Firewall-Interfaces'
     $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $taskRunner = if (Test-Path -LiteralPath $winPs) { $winPs } else { 'powershell.exe' }
     $syncAction = New-ScheduledTaskAction -Execute $taskRunner -Argument (
-        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $stagedV4Script + '" -Mode sync-interfaces -RunDir "' + $ProtectedDataDir + '" -TunInterfaceAlias "' + $TunInterfaceAlias + '"'
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $stagedV4Script + '" -Mode sync-interfaces -RunDir "' + $ProtectedDataDir + '" -TunInterfaceAlias "' + $TunInterfaceAlias + '" -WaitForTunSeconds 60'
     )
     $syncTriggerBoot = New-ScheduledTaskTrigger -AtStartup
     $syncTriggerBoot.Delay = 'PT30S'

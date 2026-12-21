@@ -48,11 +48,11 @@ def _setup_clean_home(tmp_path: Path) -> Path:
 
 
 def test_v142_version_consistency():
-    assert __version__ == "1.4.2"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 4, 2)
     plugin_json = json.loads((REPO_ROOT / "cage-plugin" / "claude-env-shield" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.4.2"
+    assert plugin_json["version"] == __version__
     server_src = (REPO_ROOT / "cage-plugin" / "claude-env-shield" / "server.py").read_text(encoding="utf-8")
-    assert '"version": "1.4.2"' in server_src
+    assert f'"version": "{__version__}"' in server_src
 
 
 def test_v142_firewall_coverage_catches_uncovered_claude_and_browsers(tmp_path: Path):
@@ -339,7 +339,7 @@ def test_v142_daily_doctor_residue_hint_and_manual_and_ps1_hardening(tmp_path: P
     # 3. Windows scripts contain 3-level SID ACL locks & TUN mixed-stack inbound rule
     v4_src = (REPO_ROOT / "scripts" / "windows" / "ipv4-guard.ps1").read_text(encoding="utf-8")
     assert "CES-Allow-Mihomo-TUN-Mixed-Inbound" in v4_src
-    assert "NeighborUnreachabilityDetection Disabled" in v4_src
+    assert "Sync-TunInterfaceRouting" in v4_src
     assert "Merge-NoProxyValue" in v4_src
     assert "T3 Code (Beta).exe" in v4_src
     assert "Codex.exe" in v4_src

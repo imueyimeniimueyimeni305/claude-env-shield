@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 SERVER_INFO = {
     "name": "claude-env-shield-mcp",
-    "version": "1.4.2",
+    "version": "1.4.3",
 }
 
 PROTOCOL_VERSION = "2024-11-05"

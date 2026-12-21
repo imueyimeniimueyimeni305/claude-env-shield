@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.4.2).
+  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.4.3).
 
 .DESCRIPTION
   Protects Claude, browsers, Node/Bun runtimes, and AI IDEs from direct public IPv4
@@ -17,9 +17,10 @@
         * Blocks RFC1918 LAN DNS ports 53 & 853 (prevents local router DNS leaks)
     - Automatically allows Clash/Mihomo core inbound TCP strictly for the local
       TUN fake-ip loopback (198.18.0.0/15 -> 198.18.0.1 / 198.18.0.0/30, zero
-      exposure on physical NICs), disables false-positive NUD on the TUN adapter,
-      and ensures the 198.18.0.0/15 TUN route so stack: mixed never hits WFP 5157
-      TCP timeouts on Windows Public network profiles.
+      exposure on physical NICs), waits for the TUN adapter on boot/logon sync
+      (-WaitForTunSeconds), and ensures + post-verifies the 198.18.0.0/15 TUN
+      route via Find-NetRoute (preserving Windows default NUD & never masking
+      errors with silent false-greens).
     - Automatically migrates legacy v1.2.x host-wide DefaultOutboundAction=Block
       setups back to DefaultOutboundAction=Allow while keeping IPv6 guard active.
     - Modes:
@@ -61,6 +62,8 @@ param(
     [string]$AppDirectPolicyPath = '',
 
     [int]$WatchdogSeconds = 240,
+
+    [int]$WaitForTunSeconds = 0,
 
     [switch]$IncludeRdpManagement,
 
@@ -425,24 +428,97 @@ function Ensure-MihomoTunMixedInboundRule([string]$CoreExePath) {
     return $true
 }
 
-function Harden-TunInterfaceRouting([object]$TunAdapter) {
-    $res = @{
-        nud_disabled       = $false
-        fake_ip_route_ok   = $false
-    }
-    if (-not $TunAdapter) { return $res }
-    $ifIdx = [int]$TunAdapter.ifIndex
+function Find-BroadProxyCoreInboundRules {
+    $broad = @()
     try {
-        Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -NeighborUnreachabilityDetection Disabled -ErrorAction SilentlyContinue | Out-Null
-        $res.nud_disabled = $true
+        $coreAfs = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+            Where-Object { $_.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\]*\.exe$' })
+        foreach ($caf in $coreAfs) {
+            $cr = Get-NetFirewallRule -PolicyStore ActiveStore -AssociatedNetFirewallApplicationFilter $caf -ErrorAction SilentlyContinue |
+                Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' -and $_.Name -ne 'CES-Allow-Mihomo-TUN-Mixed-Inbound' } |
+                Select-Object -First 1
+            if (-not $cr) { continue }
+            $adf = Get-NetFirewallAddressFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue
+            $la = if ($adf) { (@($adf.LocalAddress) -join ',') } else { 'Any' }
+            $ra = if ($adf) { (@($adf.RemoteAddress) -join ',') } else { 'Any' }
+            if ($la -eq 'Any' -and $ra -eq 'Any') {
+                $label = [string]$cr.DisplayName + ' (' + [string]$cr.Profile + ')'
+                if ($broad -notcontains $label) { $broad += $label }
+            }
+        }
     } catch { }
+    return @($broad | Sort-Object)
+}
+
+function Sync-TunInterfaceRouting([object]$TunAdapter) {
+    # Keep Windows default NUD behavior (Wintun rejects changing NUD on many builds and stays
+    # Reachable once WFP 5157 mixed-stack TCP inbound is allowed). Never silence failures or
+    # fabricate success: report actual NUD state, add 198.18.0.0/15 route if missing, and
+    # post-verify with BOTH Get-NetRoute AND live Find-NetRoute 198.18.0.161.
+    $warnings = @()
+    $res = @{
+        tun_adapter_ready          = $false
+        tun_nud_state              = 'Unknown'
+        fake_ip_route_ok           = $false
+        fake_ip_probe_iface        = ''
+        fake_ip_probe_routed_to_tun = $false
+        warnings                   = @()
+    }
+    if (-not $TunAdapter) {
+        $res.warnings = @('TUN adapter not detected; 198.18.0.0/15 route was not added.')
+        return $res
+    }
+    $ifIdx = [int]$TunAdapter.ifIndex
+    $tunAlias = [string]$TunAdapter.Name
+    if ([string]$TunAdapter.Status -ne 'Up') {
+        $res.warnings = @('TUN adapter "' + $tunAlias + '" is not Up (Status=' + [string]$TunAdapter.Status + '); skipping route creation.')
+        return $res
+    }
+    $res.tun_adapter_ready = $true
+
+    try {
+        $ipIf = Get-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction Stop
+        if ($ipIf) { $res.tun_nud_state = [string]$ipIf.NeighborUnreachabilityDetection }
+    } catch {
+        $warnings += ('Read TUN IPv4 interface state failed: ' + (Redact-Message $_.Exception.Message))
+    }
+
     try {
         $existingFake = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue)
         if ($existingFake.Count -eq 0) {
-            New-NetRoute -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+            New-NetRoute -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
         }
-        $res.fake_ip_route_ok = (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue).Count -gt 0)
-    } catch { }
+    } catch {
+        $warnings += ('Ensure 198.18.0.0/15 route on TUN failed: ' + (Redact-Message $_.Exception.Message))
+    }
+
+    try {
+        $postRoutes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue)
+        $res.fake_ip_route_ok = ($postRoutes.Count -gt 0)
+        if (-not $res.fake_ip_route_ok) {
+            $warnings += ('Post-verification failed: 198.18.0.0/15 route absent on TUN "' + $tunAlias + '".')
+        }
+    } catch {
+        $warnings += ('Post-verification Get-NetRoute failed: ' + (Redact-Message $_.Exception.Message))
+    }
+
+    try {
+        $fr = Find-NetRoute -RemoteIPAddress '198.18.0.161' -ErrorAction Stop |
+            Where-Object { $_.PSObject.Properties['DestinationPrefix'] } | Select-Object -First 1
+        if ($fr) {
+            $res.fake_ip_probe_iface = [string]$fr.InterfaceAlias
+            $res.fake_ip_probe_routed_to_tun = ([int]$fr.InterfaceIndex -eq $ifIdx -or $res.fake_ip_probe_iface -ieq $tunAlias)
+            if (-not $res.fake_ip_probe_routed_to_tun) {
+                $warnings += ('Find-NetRoute 198.18.0.161 selected "' + $res.fake_ip_probe_iface + '" instead of TUN "' + $tunAlias + '".')
+            }
+        } else {
+            $warnings += 'Find-NetRoute 198.18.0.161 returned no route.'
+        }
+    } catch {
+        $warnings += ('Post-verification Find-NetRoute failed: ' + (Redact-Message $_.Exception.Message))
+    }
+
+    $res.warnings = @($warnings)
     return $res
 }
 
@@ -523,7 +599,19 @@ Assert-Administrator
 
 if ($Mode -eq 'sync-interfaces') {
     $globalStateDir = Join-Path $env:ProgramData 'ClaudeEnvShield'
+    $syncWarnings = @()
+    $waitElapsed = 0
     $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
+    if ($WaitForTunSeconds -gt 0) {
+        $deadline = [DateTime]::UtcNow.AddSeconds($WaitForTunSeconds)
+        $waitStart = [DateTime]::UtcNow
+        while ((-not $nicInfo.tun_adapter -or [string]$nicInfo.tun_adapter.Status -ne 'Up') -and ([DateTime]::UtcNow -lt $deadline)) {
+            Start-Sleep -Seconds 3
+            $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
+        }
+        $waitElapsed = [int][Math]::Round(([DateTime]::UtcNow - $waitStart).TotalSeconds)
+    }
+
     $livePhys = @($nicInfo.phys_names)
     if (-not $livePhys.Count) { throw 'No non-TUN adapter found during sync-interfaces.' }
 
@@ -537,10 +625,15 @@ if ($Mode -eq 'sync-interfaces') {
         }
     }
 
-    # Ensure Mihomo TUN mixed-stack local inbound TCP allow rule + disable false-positive NUD + 198.18.0.0/15 route
+    # Ensure scoped local-only Mihomo TUN mixed-stack inbound TCP allow rule + verify 198.18.0.0/15 route honestly
     $coreExe = Resolve-ProxyCoreExePath $CoreProcessName $run $globalStateDir
     $tunMixedInboundOk = Ensure-MihomoTunMixedInboundRule $coreExe
-    $tunHardenRes = Harden-TunInterfaceRouting $nicInfo.tun_adapter
+    if (-not $tunMixedInboundOk) {
+        $syncWarnings += 'Proxy core executable not found; CES-Allow-Mihomo-TUN-Mixed-Inbound could not be created/refreshed.'
+    }
+    $tunSyncRes = Sync-TunInterfaceRouting $nicInfo.tun_adapter
+    $syncWarnings += @($tunSyncRes.warnings)
+    $broadInbound = Find-BroadProxyCoreInboundRules
 
     # Also protect any newly installed or auto-updated Claude/browser/IDE executables
     $discoveredExes = Find-ClaudeProtectedExecutables $ExtraProtectedExes
@@ -572,16 +665,22 @@ if ($Mode -eq 'sync-interfaces') {
     }
 
     Save-Json @{
-        synced                    = $true
-        tun_alias                 = $nicInfo.tun_name
-        physical_nics             = $livePhys
-        updated_rule_count        = $existingRules.Count
-        added_new_exe_count       = $newExes.Count
-        added_new_rule_count      = $addedNewRules
-        tun_mixed_inbound_allowed = $tunMixedInboundOk
-        tun_nud_disabled          = [bool]$tunHardenRes.nud_disabled
-        tun_fake_ip_route_ok      = [bool]$tunHardenRes.fake_ip_route_ok
-        utc                       = [DateTime]::UtcNow.ToString('o')
+        synced                       = $true
+        tun_alias                    = $nicInfo.tun_name
+        tun_adapter_ready            = [bool]$tunSyncRes.tun_adapter_ready
+        tun_wait_elapsed_seconds     = $waitElapsed
+        physical_nics                = $livePhys
+        updated_rule_count           = $existingRules.Count
+        added_new_exe_count          = $newExes.Count
+        added_new_rule_count         = $addedNewRules
+        tun_mixed_inbound_allowed    = $tunMixedInboundOk
+        tun_nud_state                = [string]$tunSyncRes.tun_nud_state
+        tun_fake_ip_route_ok         = [bool]$tunSyncRes.fake_ip_route_ok
+        tun_fake_ip_probe_iface      = [string]$tunSyncRes.fake_ip_probe_iface
+        tun_fake_ip_routed_to_tun    = [bool]$tunSyncRes.fake_ip_probe_routed_to_tun
+        broad_core_inbound_rules     = @($broadInbound)
+        warnings                     = @($syncWarnings)
+        utc                          = [DateTime]::UtcNow.ToString('o')
     } 'interfaces-synced.json'
     Write-Output (Get-Content (Join-Path $run 'interfaces-synced.json') -Raw)
     exit 0
@@ -721,13 +820,14 @@ if ($Mode -eq 'apply') {
         $blockRuleCount = New-ClaudeGuardRulesForExecutables $protectedExes $phys $publicRanges
 
         # Allow Mihomo TUN mixed-stack local inbound TCP (198.18.0.0/15 -> 198.18.0.1, zero physical NIC exposure)
-        # and harden Meta TUN NUD + 198.18.0.0/15 route so Public firewall profile never drops TUN TCP (WFP 5157).
+        # and ensure + post-verify 198.18.0.0/15 TUN route honestly (keeping Windows default NUD).
         $coreExePath = Resolve-ProxyCoreExePath $CoreProcessName $run $globalStateDir
         if ($coreExePath) {
             Set-Content -LiteralPath (Join-Path $globalStateDir 'core-exe.txt') -Value $coreExePath -Encoding UTF8
         }
         $tunMixedInboundOk = Ensure-MihomoTunMixedInboundRule $coreExePath
-        $tunHardenRes = Harden-TunInterfaceRouting $nicInfo.tun_adapter
+        $tunSyncRes = Sync-TunInterfaceRouting $nicInfo.tun_adapter
+        $broadInbound = Find-BroadProxyCoreInboundRules
 
         # Keep DefaultOutboundAction = Allow so domestic apps & P2P UDP remote control work 100% natively,
         # while explicit Outbound Block rules strictly lock Claude, browsers, Node/Bun & AI IDEs on $phys!
@@ -791,8 +891,13 @@ if ($Mode -eq 'apply') {
             block_rule_count          = $blockRuleCount
             physical_nic_count        = $phys.Count
             tun_mixed_inbound_allowed = $tunMixedInboundOk
-            tun_nud_disabled          = [bool]$tunHardenRes.nud_disabled
-            tun_fake_ip_route_ok      = [bool]$tunHardenRes.fake_ip_route_ok
+            tun_adapter_ready         = [bool]$tunSyncRes.tun_adapter_ready
+            tun_nud_state             = [string]$tunSyncRes.tun_nud_state
+            tun_fake_ip_route_ok      = [bool]$tunSyncRes.fake_ip_route_ok
+            tun_fake_ip_probe_iface   = [string]$tunSyncRes.fake_ip_probe_iface
+            tun_fake_ip_routed_to_tun = [bool]$tunSyncRes.fake_ip_probe_routed_to_tun
+            broad_core_inbound_rules  = @($broadInbound)
+            tun_warnings              = @($tunSyncRes.warnings)
             watchdog_seconds          = $WatchdogSeconds
             utc                       = [DateTime]::UtcNow.ToString('o')
         } 'applied.json'
@@ -818,7 +923,8 @@ if ($Mode -eq 'verify') {
         }
     }
     $tunMixedIn = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-Allow-Mihomo-TUN-Mixed-Inbound' -ErrorAction SilentlyContinue
-    $tunMixedInOk = [bool]($tunMixedIn -and $tunMixedIn.Enabled -eq 'True' -and $tunMixedIn.Action -eq 'Allow' -and $tunMixedIn.Direction -eq 'Inbound')
+    $tunMixedInOk = [bool]($tunMixedIn -and $tunMixedIn.Enabled -eq 'True' -and $tunMixedIn.Action -eq 'Allow' -and $tunMixedIn.Direction -eq 'Inbound' -and ([string]$tunMixedIn.Profile -match 'Any|Public'))
+    $broadInbound = Find-BroadProxyCoreInboundRules
 
     $summary = [pscustomobject]@{
         guard_mode                    = 'claude-scoped'
@@ -828,6 +934,7 @@ if ($Mode -eq 'verify') {
         total_guard_rule_count        = $activeGroupBlocks.Count
         guarded_programs              = @($guardedPrograms | Sort-Object)
         tun_mixed_inbound_rule_active = $tunMixedInOk
+        broad_core_inbound_rules      = @($broadInbound)
         ipv6_guard_active             = (-not $SkipIPv6Prerequisite)
         utc                           = [DateTime]::UtcNow.ToString('o')
     }
