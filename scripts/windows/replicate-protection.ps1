@@ -1,7 +1,7 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.3.0).
+  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.4.2).
 
 .DESCRIPTION
   Deploys ONE unified, zero-friction, fail-closed standard for any Windows PC
@@ -111,6 +111,25 @@ function Invoke-Checked([string]$Exe, [string[]]$Args, [string]$Label) {
     & $Exe @Args
     if ($LASTEXITCODE -ne 0) {
         throw ($Label + ' failed with exit code ' + $LASTEXITCODE)
+    }
+}
+
+function Lock-AdminOnlyAcl([string]$TargetPath, [switch]$IsDirectory) {
+    # Break inheritance and strip Authenticated Users / CREATOR OWNER / non-admin Modify rights
+    # using language-neutral Windows well-known SIDs:
+    #   *S-1-5-18      = NT AUTHORITY\SYSTEM
+    #   *S-1-5-32-544  = BUILTIN\Administrators
+    #   *S-1-5-32-545  = BUILTIN\Users (Read & Execute ONLY — zero Write/Modify/Rename!)
+    if (-not (Test-Path -LiteralPath $TargetPath)) {
+        throw ('Cannot lock ACL on missing path: ' + $TargetPath)
+    }
+    if ($IsDirectory) {
+        & icacls.exe $TargetPath /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    } else {
+        & icacls.exe $TargetPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:RX' | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw ('Failed to enforce admin-only ACL on: ' + $TargetPath)
     }
 }
 
@@ -493,10 +512,43 @@ if (-not $SkipFirewall) {
     & $v4Script -Mode commit -RunDir $RunDir
     if ($LASTEXITCODE -ne 0) { throw 'IPv4 guard commit failed.' }
 
-    # Register lightweight SYSTEM boot/logon sync task to keep physical NIC aliases & auto-updated Claude binaries synced
+    # Stage sync scripts into admin-locked %ProgramData%\ClaudeEnvShield\scripts\ so the SYSTEM
+    # scheduled task NEVER executes a script inside a user-writable directory (eliminates LPE!).
+    # Lock ALL THREE levels (parent root, scripts dir, and every staged script file) to remove
+    # inherited Authenticated Users:(M) rename/replace rights from %ProgramData%.
+    if (-not (Test-Path -LiteralPath $ProtectedDataDir)) {
+        New-Item -ItemType Directory -Path $ProtectedDataDir -Force | Out-Null
+    }
+    $stagedScriptsDir = Join-Path $ProtectedDataDir 'scripts'
+    if (-not (Test-Path -LiteralPath $stagedScriptsDir)) {
+        New-Item -ItemType Directory -Path $stagedScriptsDir -Force | Out-Null
+    }
+    Lock-AdminOnlyAcl -TargetPath $ProtectedDataDir -IsDirectory
+    Lock-AdminOnlyAcl -TargetPath $stagedScriptsDir -IsDirectory
+
+    $stagedV4Script = Join-Path $stagedScriptsDir 'ipv4-guard.ps1'
+    if ([IO.Path]::GetFullPath($v4Script) -ine [IO.Path]::GetFullPath($stagedV4Script)) {
+        Copy-Item -LiteralPath $v4Script -Destination $stagedV4Script -Force
+    }
+    Lock-AdminOnlyAcl -TargetPath $stagedV4Script
+
+    foreach ($auxName in @('ipv4-guard-watchdog.ps1', 'ipv6-guard.ps1')) {
+        $auxSrc = Join-Path (Split-Path -Parent $v4Script) $auxName
+        if (Test-Path -LiteralPath $auxSrc -PathType Leaf) {
+            $auxDst = Join-Path $stagedScriptsDir $auxName
+            if ([IO.Path]::GetFullPath($auxSrc) -ine [IO.Path]::GetFullPath($auxDst)) {
+                Copy-Item -LiteralPath $auxSrc -Destination $auxDst -Force
+            }
+            Lock-AdminOnlyAcl -TargetPath $auxDst
+        }
+    }
+
+    # Register lightweight SYSTEM boot/logon sync task pointing ONLY to the ACL-locked ProgramData script
     $syncTaskName = 'CES-Sync-Firewall-Interfaces'
-    $syncAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
-        '-NoProfile -ExecutionPolicy Bypass -File "' + $v4Script + '" -Mode sync-interfaces -RunDir "' + $ProtectedDataDir + '" -TunInterfaceAlias "' + $TunInterfaceAlias + '"'
+    $winPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $taskRunner = if (Test-Path -LiteralPath $winPs) { $winPs } else { 'powershell.exe' }
+    $syncAction = New-ScheduledTaskAction -Execute $taskRunner -Argument (
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $stagedV4Script + '" -Mode sync-interfaces -RunDir "' + $ProtectedDataDir + '" -TunInterfaceAlias "' + $TunInterfaceAlias + '"'
     )
     $syncTriggerBoot = New-ScheduledTaskTrigger -AtStartup
     $syncTriggerBoot.Delay = 'PT30S'
@@ -505,6 +557,7 @@ if (-not $SkipFirewall) {
     $syncPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $syncSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     Register-ScheduledTask -TaskName $syncTaskName -Action $syncAction -Trigger @($syncTriggerBoot, $syncTriggerLogon) -Principal $syncPrincipal -Settings $syncSettings -Force | Out-Null
+    Write-Host ('[CES] Staged ACL-locked SYSTEM sync task (' + $syncTaskName + ') -> ' + $stagedV4Script) -ForegroundColor Green
 }
 
 # Step 6: Refresh saved config & run final 0-100 health check

@@ -161,6 +161,115 @@ def discover_live_unix_mihomo_sockets(extra_dirs: Sequence[Path] = ()) -> List[s
     return sorted(set(matches), key=_priority)
 
 
+def _evaluate_windows_tun_live_health(live_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate live Windows Find-NetRoute / Get-NetNeighbor TUN routing health.
+
+    Catches the subtle Windows failure mode where `route print -4` still shows a TUN
+    route, yet Wintun's gateway (`198.18.0.2`) went `Unreachable` (NUD) or `Meta 0.0.0.0/0`
+    degraded to `Probe`/`Dead` (often triggered when Windows Public firewall drops Mihomo
+    `stack: mixed` local TUN TCP with WFP Event ID 5157), causing Fake-IP `198.18.0.161`
+    to fail over to the physical NIC.
+    """
+    tun_alias = str(live_data.get("tun_alias") or "").strip()
+    tun_idx = live_data.get("tun_ifindex")
+    fake_alias = str(live_data.get("fake_ip_probe_iface") or "").strip()
+    fake_idx = live_data.get("fake_ip_probe_ifindex")
+    fake_nh = str(live_data.get("fake_ip_probe_nexthop") or "").strip()
+    fake_state = str(live_data.get("fake_ip_probe_state") or "").strip()
+    def_alias = str(live_data.get("default_probe_iface") or "").strip()
+    def_state = str(live_data.get("default_probe_state") or "").strip()
+    tun_def_state = str(live_data.get("tun_default_route_state") or "").strip()
+    nb_state = str(live_data.get("tun_neighbor_state") or "").strip()
+
+    def _looks_like_tun(alias: str, idx: Any, nexthop: str) -> bool:
+        if tun_idx is not None and idx is not None and int(idx) == int(tun_idx):
+            return True
+        if tun_alias and alias and alias.lower() == tun_alias.lower():
+            return True
+        low = alias.lower()
+        if any(low.startswith(pref) for pref in ("meta", "mihomo", "flclash", "clash")):
+            return True
+        if nexthop.startswith("198.18.") or nexthop.startswith("198.19."):
+            return True
+        return False
+
+    fake_routed_to_tun: Optional[bool] = None
+    if fake_alias or fake_idx is not None or fake_nh:
+        fake_routed_to_tun = _looks_like_tun(fake_alias, fake_idx, fake_nh)
+
+    degraded_reasons: List[str] = []
+    if fake_routed_to_tun is False:
+        degraded_reasons.append(f"fake_ip_routed_to_non_tun:{fake_alias or 'unknown'}")
+    if nb_state.lower() == "unreachable":
+        degraded_reasons.append("tun_gateway_neighbor_unreachable")
+    if tun_def_state.lower() in ("dead", "probe"):
+        degraded_reasons.append(f"tun_default_route_{tun_def_state.lower()}")
+    if fake_state.lower() in ("dead", "probe") and fake_routed_to_tun is True:
+        degraded_reasons.append(f"fake_ip_route_{fake_state.lower()}")
+
+    return {
+        "live_checked": True,
+        "tun_alias": tun_alias or None,
+        "fake_ip_probe_iface": fake_alias or None,
+        "fake_ip_routed_to_tun": fake_routed_to_tun,
+        "default_probe_iface": def_alias or None,
+        "default_probe_state": def_state or None,
+        "tun_default_route_state": tun_def_state or None,
+        "tun_neighbor_state": nb_state or None,
+        "tun_route_degraded": len(degraded_reasons) > 0,
+        "tun_degraded_reasons": degraded_reasons,
+    }
+
+
+def _inspect_windows_live_tun_health() -> Optional[Dict[str, Any]]:
+    """Query live Windows Find-NetRoute, Get-NetRoute State, and Get-NetNeighbor on Wintun."""
+    if sys.platform != "win32":
+        return None
+    ps_script = (
+        "$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+        "$tun = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(Meta|Mihomo|FlClash|Clash)' } | Select-Object -First 1; "
+        "if (-not $tun) { "
+        "  $r15 = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "  if ($r15) { $tun = Get-NetAdapter -InterfaceIndex $r15.InterfaceIndex -ErrorAction SilentlyContinue | Select-Object -First 1 } "
+        "}; "
+        "$tunIdx = if ($tun) { [int]$tun.ifIndex } else { $null }; "
+        "$tunAlias = if ($tun) { [string]$tun.Name } else { '' }; "
+        "$frFake = Find-NetRoute -RemoteIPAddress '198.18.0.161' -ErrorAction SilentlyContinue | Where-Object { $_.PSObject.Properties['DestinationPrefix'] } | Select-Object -First 1; "
+        "$frDef = Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction SilentlyContinue | Where-Object { $_.PSObject.Properties['DestinationPrefix'] } | Select-Object -First 1; "
+        "$nb = Get-NetNeighbor -AddressFamily IPv4 -IPAddress '198.18.0.2' -ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "$tunDef = if ($tunIdx -ne $null) { Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $tunIdx -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }; "
+        "if (-not $tunDef -and $frDef -and $tunIdx -ne $null -and [int]$frDef.InterfaceIndex -eq $tunIdx) { $tunDef = $frDef }; "
+        "$out = [ordered]@{ "
+        "  tun_alias = $tunAlias; "
+        "  tun_ifindex = $tunIdx; "
+        "  fake_ip_probe_iface = if ($frFake) { [string]$frFake.InterfaceAlias } else { '' }; "
+        "  fake_ip_probe_ifindex = if ($frFake) { [int]$frFake.InterfaceIndex } else { $null }; "
+        "  fake_ip_probe_nexthop = if ($frFake) { [string]$frFake.NextHop } else { '' }; "
+        "  fake_ip_probe_state = if ($frFake) { [string]$frFake.State } else { '' }; "
+        "  default_probe_iface = if ($frDef) { [string]$frDef.InterfaceAlias } else { '' }; "
+        "  default_probe_state = if ($frDef) { [string]$frDef.State } else { '' }; "
+        "  tun_default_route_state = if ($tunDef) { [string]$tunDef.State } else { '' }; "
+        "  tun_neighbor_state = if ($nb) { [string]$nb.State } else { '' } "
+        "}; "
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+        raw = (proc.stdout or "").strip()
+        if proc.returncode == 0 and raw.startswith("{"):
+            return _evaluate_windows_tun_live_health(json.loads(raw))
+    except Exception:
+        return None
+    return None
+
+
 def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
     """Read-only, zero-privilege inspection of the live OS kernel routing table for Clash TUN.
 
@@ -269,8 +378,8 @@ def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
                 if dest == "198.18.0.0" and mask in ("255.254.0.0", "255.255.0.0"):
                     has_fake_ip = True
                 if (
-                    (dest == "0.0.0.0" and mask in ("0.0.0.0", "128.0.0.0"))
-                    or (dest == "128.0.0.0" and mask == "128.0.0.0")
+                    (dest == "0.0.0.0" and mask in ("0.0.0.0", "128.0.0.0", "192.0.0.0", "224.0.0.0", "240.0.0.0"))
+                    or (dest in ("128.0.0.0", "192.0.0.0") and mask in ("128.0.0.0", "192.0.0.0"))
                 ) and (
                     iface.startswith("198.18.")
                     or iface.startswith("198.19.")
@@ -278,13 +387,23 @@ def inspect_os_tun_route(platform_name: Optional[str] = None) -> Dict[str, Any]:
                     or gw.startswith("198.19.")
                 ):
                     has_split_or_default_tun = True
-            return {
+                elif (
+                    (gw.startswith("198.18.") or gw.startswith("198.19."))
+                    and dest not in ("224.0.0.0", "255.255.255.255")
+                ):
+                    has_split_or_default_tun = True
+            res: Dict[str, Any] = {
                 "checked": True,
                 "platform": plat,
                 "kernel_tun_route_active": bool(has_fake_ip or has_split_or_default_tun),
                 "fake_ip_route_active": has_fake_ip,
                 "default_split_route_active": has_split_or_default_tun,
             }
+            if sys.platform == "win32" and res["kernel_tun_route_active"]:
+                live_win = _inspect_windows_live_tun_health()
+                if isinstance(live_win, dict):
+                    res.update(live_win)
+            return res
         except Exception as exc:
             return {"checked": False, "platform": plat, "reason": type(exc).__name__}
 
@@ -765,6 +884,7 @@ def inspect_clash_runtime_state(
     result["runtime_file"] = {
         "tun_enable": bool(rt_tun.get("enable")),
         "tun_auto_route": bool(rt_tun.get("auto-route")),
+        "tun_stack": str(rt_tun.get("stack") or "").strip().lower() or None,
         "dns_enable": bool(rt_dns.get("enable", False)),
         "dns_ipv6": bool(rt_dns.get("ipv6", False)),
         "dns_nameserver_count": len(dns_nameservers),
@@ -809,6 +929,8 @@ def inspect_clash_runtime_state(
         result["kernel_tun"] = ktun
         if ktun.get("checked") and not ktun.get("kernel_tun_route_active"):
             result["drift_findings"].append("kernel_tun_route_inactive")
+        elif ktun.get("checked") and ktun.get("tun_route_degraded"):
+            result["drift_findings"].append("kernel_tun_route_degraded_or_drifted")
 
     if startup_yaml and startup_yaml.is_file():
         st_cfg = load_yaml_file(startup_yaml)

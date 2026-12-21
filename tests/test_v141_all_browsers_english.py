@@ -18,7 +18,7 @@ from claude_env_shield.env_check import inspect_browsers, run_doctor
 
 
 def test_v141_all_browsers_aligned_to_english_including_firefox_brave_vivaldi_opera_and_slots(tmp_path: Path):
-    assert __version__ == "1.4.1"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 4, 1)
     home = tmp_path / "home"
     cfg = home / ".config"
 

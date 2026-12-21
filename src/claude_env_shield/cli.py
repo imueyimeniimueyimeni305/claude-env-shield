@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.4.1."""
+"""Command-line interface for claude-env-shield v1.4.2."""
 
 from __future__ import annotations
 

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
 
 from .align import inspect_claude_cli
 from .app_direct_learner import audit_conflicting_domestic_apps, audit_installed_domestic_apps
@@ -267,6 +268,8 @@ def _inspect_windows_firewall_registry_non_admin(
     ipv6_block_active = False
     claude_guard_block_count = 0
     legacy_no_bypass = False
+    guarded_programs_set: set[str] = set()
+    tun_mixed_inbound_allowed = False
 
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{base}\\FirewallRules") as rk:
@@ -275,14 +278,30 @@ def _inspect_windows_firewall_registry_non_admin(
                 rname, rval, _ = winreg.EnumValue(rk, i)
                 fields = _parse_windows_fw_rule_value(str(rval))
                 is_active = any(v.upper() == "TRUE" for v in fields.get("active", ()))
+                if not is_active:
+                    continue
+                is_in = any(v.upper() == "IN" for v in fields.get("dir", ()))
+                is_allow = any(v.upper() == "ALLOW" for v in fields.get("action", ()))
+                if is_in and is_allow:
+                    if rname == "CES-Allow-Mihomo-TUN-Mixed-Inbound":
+                        tun_mixed_inbound_allowed = True
+                    else:
+                        for app_val in fields.get("app", ()):
+                            if re.search(r"(?i)(verge-mihomo|mihomo|flclashcore)[^\\]*\.exe$", app_val):
+                                tun_mixed_inbound_allowed = True
+                                break
                 is_out = any(v.upper() == "OUT" for v in fields.get("dir", ()))
                 is_block = any(v.upper() == "BLOCK" for v in fields.get("action", ()))
-                if not (is_active and is_out and is_block):
+                if not (is_out and is_block):
                     continue
                 if rname == ipv6_rule_name or any(v.lower() == "2000::/3" for v in fields.get("ra6", ())):
                     ipv6_block_active = True
                 if rname.startswith("CES-ClaudeGuard-Block-") and not rname.startswith("CES-ClaudeGuard-Block-LANDNS-"):
                     claude_guard_block_count += 1
+                    for app_val in fields.get("app", ()):
+                        expanded = os.path.expandvars(app_val).strip()
+                        if expanded and expanded.lower() != "any":
+                            guarded_programs_set.add(expanded)
                 if rname == "CES-IPv4-Physical-NoBypass":
                     legacy_no_bypass = True
     except OSError:
@@ -306,6 +325,8 @@ def _inspect_windows_firewall_registry_non_admin(
         "ipv6_block_active": ipv6_block_active,
         "claude_guard_block_count": claude_guard_block_count,
         "claude_guard_active": claude_guard_active,
+        "guarded_programs": sorted(guarded_programs_set),
+        "tun_mixed_inbound_allowed": tun_mixed_inbound_allowed,
         "ipv4_default_outbound_block": legacy_def_block,
         "ces_ipv4_physical_nobypass_active": legacy_no_bypass,
         "ipv4_claude_isolation_active": claude_guard_active or legacy_active,
@@ -339,6 +360,20 @@ def inspect_windows_firewall_guard(
                 "$allProfsEnabled = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0); "
                 "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
                 "  Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' -and $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' }); "
+                "$guardedProgs = @(); "
+                "foreach ($r in $cgBlocks) { "
+                "  $af = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $r -ErrorAction SilentlyContinue; "
+                "  if ($af -and $af.Program -and $af.Program -ne 'Any') { $guardedProgs += [string]$af.Program } "
+                "}; "
+                "$tunIn = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-Allow-Mihomo-TUN-Mixed-Inbound' -ErrorAction SilentlyContinue; "
+                "$tunInOk = [bool]($tunIn -and $tunIn.Enabled -eq 'True' -and $tunIn.Action -eq 'Allow' -and $tunIn.Direction -eq 'Inbound'); "
+                "if (-not $tunInOk) { "
+                "  $coreAfs = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\\\]*\\.exe$' }); "
+                "  foreach ($caf in $coreAfs) { "
+                "    $cr = Get-NetFirewallRule -PolicyStore ActiveStore -AssociatedNetFirewallApplicationFilter $caf -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Select-Object -First 1; "
+                "    if ($cr) { $tunInOk = $true; break } "
+                "  } "
+                "}; "
                 "$v4blk = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-IPv4-Physical-NoBypass' -ErrorAction SilentlyContinue; "
                 "$legacyDefBlock = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0); "
                 "$legacyNoBypass = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block'); "
@@ -349,6 +384,8 @@ def inspect_windows_firewall_guard(
                 "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
                 "  claude_guard_block_count = $cgBlocks.Count;"
                 "  claude_guard_active = $claudeGuardActive;"
+                "  guarded_programs = @($guardedProgs | Sort-Object -Unique);"
+                "  tun_mixed_inbound_allowed = $tunInOk;"
                 "  ipv4_default_outbound_block = $legacyDefBlock;"
                 "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
                 "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
@@ -369,6 +406,276 @@ def inspect_windows_firewall_guard(
         except Exception:
             out["app_direct_daemon"] = {"state": "unreadable"}
     return out
+
+
+_ADMIN_TRUSTED_SIDS = frozenset(
+    {
+        "S-1-5-18",  # NT AUTHORITY\SYSTEM
+        "S-1-5-32-544",  # BUILTIN\Administrators
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # NT SERVICE\TrustedInstaller
+    }
+)
+
+
+def _normalize_win_exe_path(raw: str) -> str:
+    """Normalize a Windows executable path for case-insensitive coverage comparison."""
+    s = os.path.expandvars(str(raw or "").strip().strip('"'))
+    return s.replace("/", "\\").lower()
+
+
+def _discover_windows_installed_claude_and_browsers(
+    cli_info: Dict[str, Any],
+) -> Tuple[List[str], List[str]]:
+    """Discover installed Windows Claude executables and major browser binaries on disk."""
+    if sys.platform != "win32":
+        return [], []
+
+    claude_exes: List[str] = []
+    seen_c: set[str] = set()
+
+    def _add_c(p: Optional[str]) -> None:
+        if not p:
+            return
+        pp = Path(p)
+        if pp.suffix.lower() != ".exe" or not pp.is_file():
+            return
+        norm = _normalize_win_exe_path(str(pp))
+        if norm not in seen_c:
+            seen_c.add(norm)
+            claude_exes.append(str(pp))
+
+    _add_c(cli_info.get("claude_path"))
+    userprofile = os.environ.get("USERPROFILE") or str(Path.home())
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    roam_app = os.environ.get("APPDATA") or ""
+    for cand in (
+        Path(userprofile) / ".local" / "bin" / "claude.exe",
+        Path(userprofile) / ".claude" / "local" / "claude.exe",
+        Path(roam_app) / "npm" / "claude.exe" if roam_app else None,
+        Path(local_app) / "AnthropicClaude" / "claude.exe" if local_app else None,
+    ):
+        if cand is not None:
+            _add_c(str(cand))
+    if local_app:
+        anth_dir = Path(local_app) / "AnthropicClaude"
+        if anth_dir.is_dir():
+            for sub in sorted(anth_dir.glob("app-*")):
+                _add_c(str(sub / "claude.exe"))
+
+    browser_exes: List[str] = []
+    seen_b: set[str] = set()
+    pf = os.environ.get("ProgramFiles") or ""
+    pf86 = os.environ.get("ProgramFiles(x86)") or ""
+    for bcand in (
+        Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe" if pf else None,
+        Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe" if pf86 else None,
+        Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe" if local_app else None,
+        Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe" if pf86 else None,
+        Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe" if pf else None,
+        Path(pf) / "Mozilla Firefox" / "firefox.exe" if pf else None,
+        Path(pf86) / "Mozilla Firefox" / "firefox.exe" if pf86 else None,
+    ):
+        if bcand is not None and bcand.is_file():
+            norm = _normalize_win_exe_path(str(bcand))
+            if norm not in seen_b:
+                seen_b.add(norm)
+                browser_exes.append(str(bcand))
+
+    return claude_exes, browser_exes
+
+
+def _audit_firewall_executable_coverage(
+    fw_guard: Dict[str, Any],
+    *,
+    expected_claude_exes: Sequence[str] = (),
+    expected_browser_exes: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Cross-check installed Claude & browser binaries against active CES IPv4 firewall guarded programs."""
+    raw_guarded = fw_guard.get("guarded_programs")
+    if fw_guard.get("guard_mode") != "claude-scoped" or not isinstance(raw_guarded, list):
+        return {
+            "checked": False,
+            "guarded_count": 0,
+            "missing_claude_exes": [],
+            "missing_browser_exes": [],
+        }
+
+    guarded_norm = {_normalize_win_exe_path(p) for p in raw_guarded if str(p).strip()}
+    missing_claude = [
+        str(p)
+        for p in expected_claude_exes
+        if str(p).strip() and _normalize_win_exe_path(p) not in guarded_norm
+    ]
+    missing_browsers = [
+        str(p)
+        for p in expected_browser_exes
+        if str(p).strip() and _normalize_win_exe_path(p) not in guarded_norm
+    ]
+    return {
+        "checked": True,
+        "guarded_count": len(guarded_norm),
+        "expected_claude_count": len(expected_claude_exes),
+        "expected_browser_count": len(expected_browser_exes),
+        "missing_claude_exes": missing_claude,
+        "missing_browser_exes": missing_browsers,
+        "all_covered": not missing_claude and not missing_browsers,
+    }
+
+
+def _extract_ps_script_from_task_args(arguments: str) -> Optional[str]:
+    """Extract the target PowerShell script path after -File from Scheduled Task arguments."""
+    text = str(arguments or "")
+    m = re.search(r'(?i)(?:^|\s)-File\s+(?:"([^"]+\.ps1)"|\'([^\']+\.ps1)\'|([^\s"]+\.ps1))', text)
+    if not m:
+        return None
+    return next((g.strip() for g in m.groups() if g and g.strip()), None)
+
+
+def _evaluate_windows_task_security(tasks: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluate Windows Scheduled Tasks for SYSTEM/Highest-privilege script & parent-dir LPE risks."""
+    findings: List[Dict[str, Any]] = []
+    checked_tasks: List[Dict[str, Any]] = []
+    for t in tasks:
+        tname = str(t.get("task_name") or "").strip()
+        principal = str(t.get("principal_user") or "").strip()
+        run_level = str(t.get("run_level") or "").strip()
+        script_path = str(t.get("script_path") or "").strip()
+        writable_paths = list(t.get("writable_paths") or [])
+        is_high_priv = (
+            principal.upper() in ("SYSTEM", "NT AUTHORITY\\SYSTEM", "S-1-5-18")
+            or run_level.lower() == "highest"
+        )
+        reasons: List[str] = []
+        if is_high_priv and script_path:
+            low_path = script_path.replace("/", "\\").lower()
+            if "\\users\\" in low_path:
+                reasons.append("script_inside_user_profile_directory")
+            for wp in writable_paths:
+                if not isinstance(wp, dict):
+                    continue
+                identities = [
+                    str(x)
+                    for x in (wp.get("non_admin_sids") or wp.get("non_admin_identities") or [])
+                    if str(x).strip() and str(x).strip().upper() not in _ADMIN_TRUSTED_SIDS
+                ]
+                if identities:
+                    reasons.append(f"non_admin_writable_acl:{wp.get('path') or 'target'}")
+        entry = {
+            "task_name": tname,
+            "principal_user": principal,
+            "run_level": run_level,
+            "script_path": script_path or None,
+            "lpe_risk": len(reasons) > 0,
+            "reasons": reasons,
+        }
+        checked_tasks.append(entry)
+        if reasons:
+            findings.append(entry)
+    return {
+        "available": True,
+        "tasks": checked_tasks,
+        "lpe_risk_count": len(findings),
+        "lpe_findings": findings,
+    }
+
+
+def inspect_windows_scheduled_task_security() -> Dict[str, Any]:
+    """Read-only inspection of CES SYSTEM Scheduled Tasks for writable script / parent-dir LPE risks."""
+    if sys.platform != "win32":
+        return {"available": False, "tasks": [], "lpe_risk_count": 0, "lpe_findings": []}
+    ps_cmd = (
+        "$trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); "
+        "$writeMask = [int]([Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Modify -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership); "
+        "$stopRoots = @($env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:SystemRoot) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\\').ToLowerInvariant() }; "
+        "$rows = @(); "
+        "foreach ($tn in @('CES-Sync-Firewall-Interfaces','CES-AppDirect-AutoRefresh')) { "
+        "  $tk = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue; "
+        "  if (-not $tk) { continue } "
+        "  $argStr = ($tk.Actions | Select-Object -First 1).Arguments; "
+        "  $sp = ''; "
+        "  if ($argStr -match '(?i)-File\\s+\"([^\"]+\\.ps1)\"') { $sp = $Matches[1] } "
+        "  elseif ($argStr -match '(?i)-File\\s+([^\\s\"]+\\.ps1)') { $sp = $Matches[1] }; "
+        "  $badPaths = @(); "
+        "  if ($sp -and (Test-Path -LiteralPath $sp)) { "
+        "    $cur = [IO.Path]::GetFullPath($sp); "
+        "    while ($cur) { "
+        "      $low = $cur.TrimEnd('\\').ToLowerInvariant(); "
+        "      if ($stopRoots -contains $low -or $low -match '^[a-z]:$') { break } "
+        "      try { "
+        "        $acl = Get-Acl -LiteralPath $cur -ErrorAction Stop; "
+        "        $nonAdm = @(); "
+        "        foreach ($ace in $acl.Access) { "
+        "          if ($ace.AccessControlType -ne 'Allow') { continue } "
+        "          if (([int]$ace.FileSystemRights -band $writeMask) -eq 0) { continue } "
+        "          $sid = ''; "
+        "          try { $sid = $ace.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$ace.IdentityReference }; "
+        "          if ($trusted -notcontains $sid) { $nonAdm += $sid } "
+        "        } "
+        "        if ($nonAdm.Count -gt 0) { $badPaths += [ordered]@{ path = $cur; non_admin_sids = @($nonAdm | Sort-Object -Unique) } } "
+        "      } catch { } "
+        "      $parent = Split-Path -Parent $cur; "
+        "      if (-not $parent -or $parent -eq $cur) { break } "
+        "      $cur = $parent "
+        "    } "
+        "  } "
+        "  $rows += [ordered]@{ "
+        "    task_name = $tn; "
+        "    principal_user = [string]$tk.Principal.UserId; "
+        "    run_level = [string]$tk.Principal.RunLevel; "
+        "    script_path = $sp; "
+        "    writable_paths = $badPaths "
+        "  } "
+        "}; "
+        "ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress"
+    )
+    try:
+        raw = _run_ps(ps_cmd, timeout=10)
+        if not raw:
+            return {"available": True, "tasks": [], "lpe_risk_count": 0, "lpe_findings": []}
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        return _evaluate_windows_task_security(parsed if isinstance(parsed, list) else [])
+    except Exception as exc:
+        return {"available": False, "error_type": type(exc).__name__, "tasks": [], "lpe_risk_count": 0, "lpe_findings": []}
+
+
+def _inspect_anthropic_base_url(
+    *, home: Optional[Path] = None, env: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    """Detect whether ANTHROPIC_BASE_URL points to a non-official third-party relay host (redacted to hostname)."""
+    from .cleanup import resolve_claude_config_dir
+
+    env_map = env if env is not None else dict(os.environ)
+    raw_url = str(env_map.get("ANTHROPIC_BASE_URL") or "").strip()
+    source = "process_env" if raw_url else ""
+    if not raw_url:
+        claude_dir = resolve_claude_config_dir(home=home if home is not None else None, env=env_map)
+        settings_path = claude_dir / "settings.json"
+        if settings_path.is_file():
+            try:
+                parsed = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("env"), dict):
+                    raw_url = str(parsed["env"].get("ANTHROPIC_BASE_URL") or "").strip()
+                    if raw_url:
+                        source = "claude_settings"
+            except Exception:
+                pass
+    if not raw_url:
+        return {"configured": False, "is_third_party": False, "host": None, "source": None}
+    try:
+        candidate = raw_url if "://" in raw_url else f"https://{raw_url}"
+        host = (urllib.parse.urlparse(candidate).hostname or "").strip().lower()
+    except Exception:
+        host = ""
+    official_suffixes = ("anthropic.com", "claude.ai", "claude.com")
+    is_official = bool(host) and any(host == s or host.endswith(f".{s}") for s in official_suffixes)
+    return {
+        "configured": True,
+        "is_third_party": bool(host) and not is_official,
+        "host": host or None,
+        "source": source,
+    }
 
 
 def inspect_os_locale_and_timezone(platform_name: Optional[str] = None) -> Dict[str, Any]:
@@ -689,6 +996,11 @@ def run_doctor(
     conflict_override: Optional[Dict[str, Any]] = None,
     isolation_mode: str = "host",
     cage_override: Optional[Dict[str, Any]] = None,
+    fw_guard_override: Optional[Dict[str, Any]] = None,
+    task_security_override: Optional[Dict[str, Any]] = None,
+    expected_claude_exes: Optional[Sequence[str]] = None,
+    expected_browser_exes: Optional[Sequence[str]] = None,
+    env_override: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run a full read-only environment health, alignment, and 0-100 scoring check.
 
@@ -838,8 +1150,10 @@ def run_doctor(
 
     os_info = inspect_os_locale_and_timezone(platform_name=plat)
     browsers = inspect_browsers(home=home, platform_name=plat, target_browser_slot=target_browser_slot)
-    privacy = audit_privacy_flags(home=home)
-    cli_info = inspect_claude_cli()
+    privacy = audit_privacy_flags(home=home, env=env_override)
+    cli_info = inspect_claude_cli(env=env_override)
+    base_url_check = _inspect_anthropic_base_url(home=home, env=env_override)
+    cli_info["anthropic_base_url_check"] = base_url_check
 
     disc = discover_proxy_installation(home=home, platform_name=plat, clash_dir=clash_dir)
     eff_mode = disc["proxy_mode"] if proxy_mode == "auto" else proxy_mode
@@ -1103,6 +1417,12 @@ def run_doctor(
     # Option B: Conflicting network accelerators (HARD penalty) & domestic/embedded browsers (0-pt note)
     conflict_audit: Optional[Dict[str, Any]] = None
     extra_notes: List[str] = list(early_notes)
+    if base_url_check.get("is_third_party"):
+        extra_notes.append(
+            f"ANTHROPIC_BASE_URL is configured to a non-official host '{base_url_check.get('host')}' "
+            f"(source: {base_url_check.get('source')}). Confirm this third-party/self-hosted API relay is authorized; "
+            "if it is your own direct relay, add its domain to NO_PROXY and Clash Layer-5 DIRECT so it bypasses overseas residential proxies."
+        )
     if conflict_override is not None:
         conflict_audit = dict(conflict_override)
     elif home is None and plat == "win32":
@@ -1131,6 +1451,7 @@ def run_doctor(
                 or "tun_disabled" in drift
                 or "mode_not_rule" in drift
                 or "kernel_tun_route_inactive" in drift
+                or "kernel_tun_route_degraded_or_drifted" in drift
             )
             else 12
         )
@@ -1143,6 +1464,17 @@ def run_doctor(
                 "Enable Clash Verge Rev Service Mode and toggle TUN off/on; verify with `netstat -rn -f inet | grep -E '198\\.18|utun'`."
                 if plat == "darwin"
                 else "Enable Clash Service Mode and toggle TUN off/on so the kernel TUN route (198.18.0.0/15) is active."
+            )
+        elif drift == "kernel_tun_route_degraded_or_drifted":
+            ktun_info = clash_info.get("kernel_tun") or {}
+            reasons_txt = ", ".join(ktun_info.get("tun_degraded_reasons") or ["tun_route_degraded"])
+            drift_summary = (
+                f"Windows TUN route is degraded or drifted ({reasons_txt}): Fake-IP 198.18.x.x traffic may fail over to a physical NIC or time out "
+                "(often caused by Windows Public firewall blocking Mihomo `stack: mixed` local TUN inbound TCP — WFP Event 5157 — or Wintun NUD marking 198.18.0.2 Unreachable)."
+            )
+            drift_fix = (
+                "Run `scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir \"$env:ProgramData\\ClaudeEnvShield\"` as Administrator "
+                "(adds scoped `CES-Allow-Mihomo-TUN-Mixed-Inbound`, disables Meta NUD, ensures `198.18.0.0/15` route), then toggle Clash TUN Off -> On once."
             )
         elif drift in ("stun_preceded_by_direct_rules", "stun_udp_guard_missing_with_direct_rules"):
             drift_summary = (
@@ -1158,11 +1490,14 @@ def run_doctor(
         penalize(f"clash:{drift}", pts, drift_summary, drift_fix)
 
     fw_guard: Optional[Dict[str, Any]] = {"skipped": True} if skip_firewall else None
-    if home is None and not skip_firewall:
-        if plat == "win32":
-            fw_guard = inspect_windows_firewall_guard()
-        else:
-            fw_guard = inspect_unix_firewall_guard(platform_name=plat)
+    if not skip_firewall:
+        if fw_guard_override is not None:
+            fw_guard = dict(fw_guard_override)
+        elif home is None:
+            if plat == "win32":
+                fw_guard = inspect_windows_firewall_guard()
+            else:
+                fw_guard = inspect_unix_firewall_guard(platform_name=plat)
     fw_actively_enforced = False
     if isinstance(fw_guard, dict) and fw_guard.get("available"):
         if plat == "win32":
@@ -1186,10 +1521,50 @@ def run_doctor(
                     "Windows Firewall Claude/browser physical-NIC IPv4 block rules (CES-ClaudeGuard-Block-*) are not active.",
                     "Run `scripts/windows/replicate-protection.ps1` in Administrator PowerShell to protect Claude, browsers, Node/Bun, and IDEs without blocking domestic apps.",
                 )
-            elif fw_guard.get("detected_via") == "persistent_registry_non_admin":
-                extra_notes.append(
-                    "Windows Firewall rules verified via non-admin PersistentStore registry; run in Administrator PowerShell for live ActiveStore kernel verification."
+            else:
+                if fw_guard.get("detected_via") == "persistent_registry_non_admin":
+                    extra_notes.append(
+                        "Windows Firewall rules verified via non-admin PersistentStore registry; run in Administrator PowerShell for live ActiveStore kernel verification."
+                    )
+                if expected_claude_exes is not None or expected_browser_exes is not None:
+                    exp_c = list(expected_claude_exes or ())
+                    exp_b = list(expected_browser_exes or ())
+                elif home is None:
+                    exp_c, exp_b = _discover_windows_installed_claude_and_browsers(cli_info)
+                else:
+                    exp_c, exp_b = [], []
+                cov_audit = _audit_firewall_executable_coverage(
+                    fw_guard,
+                    expected_claude_exes=exp_c,
+                    expected_browser_exes=exp_b,
                 )
+                fw_guard["coverage_audit"] = cov_audit
+                if cov_audit.get("checked") and cov_audit.get("missing_claude_exes"):
+                    miss_c_names = ", ".join(Path(p).name for p in cov_audit["missing_claude_exes"])
+                    penalize(
+                        "firewall_missing_claude_executable",
+                        20,
+                        f"Installed Claude executable(s) are NOT covered by CES IPv4 physical-NIC block rules ({miss_c_names}).",
+                        "Run `scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir \"$env:ProgramData\\ClaudeEnvShield\"` in Administrator PowerShell to cover newly installed Claude binaries.",
+                    )
+                if cov_audit.get("checked") and cov_audit.get("missing_browser_exes"):
+                    miss_b_names = ", ".join(Path(p).name for p in cov_audit["missing_browser_exes"])
+                    penalize(
+                        "firewall_missing_browser_executables",
+                        10,
+                        f"Installed browser executable(s) are NOT covered by CES IPv4 physical-NIC block rules ({miss_b_names}).",
+                        "Run `scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir \"$env:ProgramData\\ClaudeEnvShield\"` in Administrator PowerShell.",
+                    )
+                rt_f = clash_info.get("runtime_file") or {}
+                if (
+                    rt_f.get("tun_enable")
+                    and rt_f.get("tun_stack") in ("mixed", "system")
+                    and fw_guard.get("tun_mixed_inbound_allowed") is False
+                ):
+                    extra_notes.append(
+                        "Windows Clash TUN uses stack=mixed/system, but no inbound TCP allow rule for Mihomo (CES-Allow-Mihomo-TUN-Mixed-Inbound) was detected; "
+                        "Windows Public profile may drop local TUN TCP (WFP Event 5157) causing timeouts. Run `ipv4-guard.ps1 -Mode sync-interfaces` as Administrator."
+                    )
             fw_actively_enforced = v6_ok and v4_iso_ok
         elif plat == "darwin":
             fw_actively_enforced = bool(fw_guard.get("pf_enabled") and fw_guard.get("ces_anchor_active"))
@@ -1228,6 +1603,23 @@ def run_doctor(
             ),
         )
 
+    task_security: Optional[Dict[str, Any]] = None
+    if plat == "win32" and not skip_firewall:
+        if task_security_override is not None:
+            task_security = dict(task_security_override)
+        elif home is None:
+            task_security = inspect_windows_scheduled_task_security()
+    if isinstance(task_security, dict) and task_security.get("lpe_risk_count", 0) > 0:
+        lpe_names = ", ".join(
+            str(x.get("task_name") or "CES-Task") for x in (task_security.get("lpe_findings") or [])
+        )
+        penalize(
+            "scheduled_task_script_writable_lpe_risk",
+            15,
+            f"High-privilege Windows Scheduled Task ({lpe_names}) references a script or parent directory writable by non-admin users (Local Privilege Escalation risk).",
+            "Re-run v1.4.2+ `scripts/windows/replicate-protection.ps1` as Administrator to stage scripts in ACL-locked `%ProgramData%\\ClaudeEnvShield\\scripts\\` (SYSTEM/Administrators write only).",
+        )
+
     residue_summary: Optional[Dict[str, Any]] = None
     if check_residues:
         res_aud = audit_environment(
@@ -1246,7 +1638,7 @@ def run_doctor(
                 "local_claude_residue_present",
                 15,
                 f"{len(actionable_res)} actionable local Claude residue item(s) remain on disk ({', '.join(residue_summary['scopes_with_residue'])}).",
-                "Close Claude & run `ces reset-wizard --apply` (or `ces clean --scopes identity,telemetry,sessions,proxy-logs --apply`).",
+                "Active daily use: re-run with `--skip-residue-check` to inspect network/firewall without clearing your live session. Post-ban / fresh registration: close Claude & run `ces reset-wizard --apply` (or `ces clean --scopes identity,telemetry,sessions,proxy-logs --apply`).",
             )
 
     report: Dict[str, Any] = {
@@ -1261,6 +1653,7 @@ def run_doctor(
         "claude_cli": cli_info,
         "clash": clash_info,
         "firewall_guard": fw_guard,
+        "scheduled_task_security": task_security,
         "local_residues": residue_summary,
         "notes": [
             "Webmail/account UIs (such as Outlook or Google Account) store their own cloud display language "

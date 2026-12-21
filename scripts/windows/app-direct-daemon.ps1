@@ -47,6 +47,20 @@ function Assert-Administrator {
     }
 }
 
+function Lock-AdminOnlyAcl([string]$TargetPath, [switch]$IsDirectory) {
+    if (-not (Test-Path -LiteralPath $TargetPath)) {
+        throw ('Cannot lock ACL on missing path: ' + $TargetPath)
+    }
+    if ($IsDirectory) {
+        & icacls.exe $TargetPath /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    } else {
+        & icacls.exe $TargetPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:RX' | Out-Null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw ('Failed to enforce admin-only ACL on: ' + $TargetPath)
+    }
+}
+
 function Resolve-FirstHopArgs {
     if (-not (Test-Path -LiteralPath $FirstHopsFile)) { return @() }
     $rows = @(Get-Content -LiteralPath $FirstHopsFile -Raw -Encoding UTF8 | ConvertFrom-Json)
@@ -176,7 +190,34 @@ if ($Mode -eq 'install') {
     if ($resolvedPy -match '\\WindowsApps\\') {
         throw ('PythonExe (' + $resolvedPy + ') is a user-scoped WindowsApps alias inaccessible to NT AUTHORITY\SYSTEM. Pass -PythonExe <real_python_exe_path>.')
     }
-    $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath +
+    # Stage daemon & sibling ipv4-guard scripts under ACL-locked %ProgramData%\ClaudeEnvShield\scripts\
+    # (never run a SYSTEM task directly from a user-writable clone directory!)
+    if (-not (Test-Path -LiteralPath $dataRoot)) {
+        New-Item -ItemType Directory -Path $dataRoot -Force | Out-Null
+    }
+    $stagedScriptsDir = Join-Path $dataRoot 'scripts'
+    if (-not (Test-Path -LiteralPath $stagedScriptsDir)) {
+        New-Item -ItemType Directory -Path $stagedScriptsDir -Force | Out-Null
+    }
+    Lock-AdminOnlyAcl -TargetPath $dataRoot -IsDirectory
+    Lock-AdminOnlyAcl -TargetPath $stagedScriptsDir -IsDirectory
+
+    $stagedDaemonScript = Join-Path $stagedScriptsDir 'app-direct-daemon.ps1'
+    if ([IO.Path]::GetFullPath($PSCommandPath) -ine [IO.Path]::GetFullPath($stagedDaemonScript)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $stagedDaemonScript -Force
+    }
+    Lock-AdminOnlyAcl -TargetPath $stagedDaemonScript
+
+    $srcV4 = Join-Path $PSScriptRoot 'ipv4-guard.ps1'
+    if (Test-Path -LiteralPath $srcV4 -PathType Leaf) {
+        $dstV4 = Join-Path $stagedScriptsDir 'ipv4-guard.ps1'
+        if ([IO.Path]::GetFullPath($srcV4) -ine [IO.Path]::GetFullPath($dstV4)) {
+            Copy-Item -LiteralPath $srcV4 -Destination $dstV4 -Force
+        }
+        Lock-AdminOnlyAcl -TargetPath $dstV4
+    }
+
+    $args = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $stagedDaemonScript +
         '" -Mode run-daemon -PolicyPath "' + $PolicyPath +
         '" -RuntimeYaml "' + $RuntimeYaml +
         '" -FirstHopsFile "' + $FirstHopsFile +

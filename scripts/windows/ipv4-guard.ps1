@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.3.0).
+  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.4.2).
 
 .DESCRIPTION
   Protects Claude, browsers, Node/Bun runtimes, and AI IDEs from direct public IPv4
@@ -15,6 +15,11 @@
       discovered Claude, browser, Node/Bun, and AI IDE executables:
         * Blocks ALL public IPv4 ranges (allowing 127.0.0.0/8 loopback proxy & LAN)
         * Blocks RFC1918 LAN DNS ports 53 & 853 (prevents local router DNS leaks)
+    - Automatically allows Clash/Mihomo core inbound TCP strictly for the local
+      TUN fake-ip loopback (198.18.0.0/15 -> 198.18.0.1 / 198.18.0.0/30, zero
+      exposure on physical NICs), disables false-positive NUD on the TUN adapter,
+      and ensures the 198.18.0.0/15 TUN route so stack: mixed never hits WFP 5157
+      TCP timeouts on Windows Public network profiles.
     - Automatically migrates legacy v1.2.x host-wide DefaultOutboundAction=Block
       setups back to DefaultOutboundAction=Allow while keeping IPv6 guard active.
     - Modes:
@@ -151,6 +156,7 @@ function Get-LiveTunAndPhysicalAdapters([string]$PreferredTun) {
 function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
     $targetNames = @(
         'claude.exe',
+        'claude-code.exe',
         'chrome.exe',
         'msedge.exe',
         'firefox.exe',
@@ -171,7 +177,10 @@ function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
         'Code.exe',
         'Cursor.exe',
         'Windsurf.exe',
-        'Antigravity.exe'
+        'Antigravity.exe',
+        'Codex.exe',
+        'T3 Code.exe',
+        'T3 Code (Beta).exe'
     )
     foreach ($ex in @($ExtraNames)) {
         $clean = ([string]$ex).Trim()
@@ -196,8 +205,11 @@ function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
 
     # 1. Running processes (authoritative full paths on any drive)
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
-        if ($p.Name -and $p.ExecutablePath -and $wantSet.ContainsKey($p.Name.ToLowerInvariant())) {
-            & $addPath $p.ExecutablePath
+        if ($p.Name -and $p.ExecutablePath) {
+            $lname = $p.Name.ToLowerInvariant()
+            if ($wantSet.ContainsKey($lname) -or $lname -like 't3 code*.exe') {
+                & $addPath $p.ExecutablePath
+            }
         }
     }
 
@@ -240,18 +252,25 @@ function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
         (Join-Path $homeDir '.bun\bin\bun.exe'),
         (Join-Path $homeDir '.deno\bin\deno.exe'),
         (Join-Path $homeDir '.local\bin\claude.exe'),
+        (Join-Path $homeDir '.claude\local\claude.exe'),
+        (Join-Path $roam 'npm\claude.exe'),
         (Join-Path $local 'Programs\Microsoft VS Code\Code.exe'),
         (Join-Path $pf 'Microsoft VS Code\Code.exe'),
         (Join-Path $local 'Programs\cursor\Cursor.exe'),
         (Join-Path $local 'Programs\Windsurf\Windsurf.exe'),
         (Join-Path $local 'Programs\Antigravity\Antigravity.exe'),
-        (Join-Path $pf 'Antigravity\Antigravity.exe')
+        (Join-Path $pf 'Antigravity\Antigravity.exe'),
+        (Join-Path $local 'Programs\t3code\T3 Code.exe'),
+        (Join-Path $local 'Programs\t3code\T3 Code (Beta).exe')
     )
     foreach ($dp in $directPaths) { & $addPath $dp }
 
-    # 5. Versioned / nested Electron & nvm/fnm/browser folders
+    # 5. Versioned / nested Electron & nvm/fnm/browser/AI-wrapper folders
     $scanDirs = @(
         (Join-Path $local 'AnthropicClaude'),
+        (Join-Path $local 'Programs\t3code'),
+        (Join-Path $local 'Programs\claude'),
+        (Join-Path $local 'Programs\Claude'),
         (Join-Path $local 'Programs\Opera'),
         (Join-Path $local 'Vivaldi\Application'),
         (Join-Path $local '360Chrome'),
@@ -267,7 +286,8 @@ function Find-ClaudeProtectedExecutables([string[]]$ExtraNames) {
         if (-not $sd -or -not (Test-Path -LiteralPath $sd -PathType Container)) { continue }
         try {
             Get-ChildItem -LiteralPath $sd -Filter '*.exe' -Recurse -Depth 3 -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($wantSet.ContainsKey($_.Name.ToLowerInvariant())) {
+                $lname = $_.Name.ToLowerInvariant()
+                if ($wantSet.ContainsKey($lname) -or $lname -like 't3 code*.exe') {
                     & $addPath $_.FullName
                 }
             }
@@ -333,6 +353,119 @@ function Restore-LegacyDisabledAllowRules([string]$GlobalStateDir) {
     }
 }
 
+function Resolve-ProxyCoreExePath([string]$RequestedCoreName, [string]$RunPath, [string]$GlobalStateDir) {
+    $candidates = if ($RequestedCoreName -and $RequestedCoreName -ne 'auto') {
+        @($RequestedCoreName)
+    } else {
+        @('verge-mihomo.exe', 'verge-mihomo-alpha.exe', 'mihomo.exe', 'mihomo-alpha.exe', 'FlClashCore.exe', 'clash-meta.exe', 'clash.exe')
+    }
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    foreach ($cand in $candidates) {
+        $hit = $procs | Where-Object { $_.Name -ieq $cand -and $_.ExecutablePath } | Select-Object -First 1
+        if ($hit -and (Test-Path -LiteralPath $hit.ExecutablePath -PathType Leaf)) {
+            return [IO.Path]::GetFullPath([string]$hit.ExecutablePath)
+        }
+    }
+    foreach ($hintFile in @(
+        (Join-Path $RunPath 'core-exe.txt'),
+        (Join-Path $GlobalStateDir 'core-exe.txt')
+    )) {
+        if ($hintFile -and (Test-Path -LiteralPath $hintFile -PathType Leaf)) {
+            $saved = (Get-Content -LiteralPath $hintFile -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($saved -and (Test-Path -LiteralPath $saved -PathType Leaf)) {
+                return [IO.Path]::GetFullPath($saved)
+            }
+        }
+    }
+    $coreXml = Join-Path $RunPath 'core.clixml'
+    if (Test-Path -LiteralPath $coreXml -PathType Leaf) {
+        try {
+            $cObj = Import-Clixml $coreXml -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cObj -and $cObj.ExecutablePath -and (Test-Path -LiteralPath $cObj.ExecutablePath -PathType Leaf)) {
+                return [IO.Path]::GetFullPath([string]$cObj.ExecutablePath)
+            }
+        } catch { }
+    }
+    foreach ($fallback in @(
+        (Join-Path $env:ProgramFiles 'Clash Verge\verge-mihomo.exe'),
+        (Join-Path $env:ProgramFiles 'Clash Verge\verge-mihomo-alpha.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Clash Verge\verge-mihomo.exe'),
+        (Join-Path $env:ProgramFiles 'FlClash\FlClashCore.exe')
+    )) {
+        if ($fallback -and (Test-Path -LiteralPath $fallback -PathType Leaf)) {
+            return [IO.Path]::GetFullPath($fallback)
+        }
+    }
+    return ''
+}
+
+function Ensure-MihomoTunMixedInboundRule([string]$CoreExePath) {
+    # Windows classifies Wintun/Meta virtual adapters under the Public firewall profile
+    # (DefaultInboundAction=Block). In Mihomo `tun.stack: mixed` or `system`, local TCP
+    # packets (198.18.0.0/15 -> 198.18.0.1) traverse the Windows TCP stack as inbound
+    # connections to the proxy core and are dropped with WFP Event ID 5157 unless explicitly
+    # allowed. Scoping LocalAddress to 198.18.0.1 & 198.18.0.0/30 and RemoteAddress to
+    # 198.18.0.0/15 leaves ZERO inbound exposure on any physical NIC!
+    $ruleName = 'CES-Allow-Mihomo-TUN-Mixed-Inbound'
+    if (-not $CoreExePath -or -not (Test-Path -LiteralPath $CoreExePath -PathType Leaf)) {
+        return $false
+    }
+    Get-NetFirewallRule -PolicyStore PersistentStore -Name $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    New-NetFirewallRule -Name $ruleName `
+        -DisplayName 'CES Allow Mihomo TUN Mixed-Stack Local Inbound TCP' `
+        -Group $GroupName `
+        -Direction Inbound `
+        -Action Allow `
+        -Protocol TCP `
+        -Profile Any `
+        -Program $CoreExePath `
+        -LocalAddress @('198.18.0.1', '198.18.0.0/30') `
+        -RemoteAddress '198.18.0.0/15' `
+        -PolicyStore PersistentStore | Out-Null
+    return $true
+}
+
+function Harden-TunInterfaceRouting([object]$TunAdapter) {
+    $res = @{
+        nud_disabled       = $false
+        fake_ip_route_ok   = $false
+    }
+    if (-not $TunAdapter) { return $res }
+    $ifIdx = [int]$TunAdapter.ifIndex
+    try {
+        Set-NetIPInterface -InterfaceIndex $ifIdx -AddressFamily IPv4 -NeighborUnreachabilityDetection Disabled -ErrorAction SilentlyContinue | Out-Null
+        $res.nud_disabled = $true
+    } catch { }
+    try {
+        $existingFake = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue)
+        if ($existingFake.Count -eq 0) {
+            New-NetRoute -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -NextHop '0.0.0.0' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+        }
+        $res.fake_ip_route_ok = (@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '198.18.0.0/15' -InterfaceIndex $ifIdx -ErrorAction SilentlyContinue).Count -gt 0)
+    } catch { }
+    return $res
+}
+
+function Merge-NoProxyValue([string]$ExistingValue) {
+    $defaults = @('localhost', '127.0.0.1', '::1')
+    $parts = @()
+    $seen = @{}
+    foreach ($tok in $defaults) {
+        $seen[$tok.ToLowerInvariant()] = $true
+        $parts += $tok
+    }
+    if ($ExistingValue) {
+        foreach ($raw in ($ExistingValue -split ',')) {
+            $t = $raw.Trim()
+            if ($t -and -not $seen.ContainsKey($t.ToLowerInvariant())) {
+                $seen[$t.ToLowerInvariant()] = $true
+                $parts += $t
+            }
+        }
+    }
+    return ($parts -join ',')
+}
+
 function New-ClaudeGuardRulesForExecutables([string[]]$ExePaths, [string[]]$PhysAdapters, [string[]]$PublicRanges) {
     $lanCidrs = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
     $idx = 0
@@ -389,6 +522,7 @@ if ($Mode -eq 'commit') {
 Assert-Administrator
 
 if ($Mode -eq 'sync-interfaces') {
+    $globalStateDir = Join-Path $env:ProgramData 'ClaudeEnvShield'
     $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
     $livePhys = @($nicInfo.phys_names)
     if (-not $livePhys.Count) { throw 'No non-TUN adapter found during sync-interfaces.' }
@@ -402,6 +536,11 @@ if ($Mode -eq 'sync-interfaces') {
             if ($af -and $af.Program) { $existingProgPaths[$af.Program.ToLowerInvariant()] = $true }
         }
     }
+
+    # Ensure Mihomo TUN mixed-stack local inbound TCP allow rule + disable false-positive NUD + 198.18.0.0/15 route
+    $coreExe = Resolve-ProxyCoreExePath $CoreProcessName $run $globalStateDir
+    $tunMixedInboundOk = Ensure-MihomoTunMixedInboundRule $coreExe
+    $tunHardenRes = Harden-TunInterfaceRouting $nicInfo.tun_adapter
 
     # Also protect any newly installed or auto-updated Claude/browser/IDE executables
     $discoveredExes = Find-ClaudeProtectedExecutables $ExtraProtectedExes
@@ -433,13 +572,16 @@ if ($Mode -eq 'sync-interfaces') {
     }
 
     Save-Json @{
-        synced               = $true
-        tun_alias            = $nicInfo.tun_name
-        physical_nics        = $livePhys
-        updated_rule_count   = $existingRules.Count
-        added_new_exe_count  = $newExes.Count
-        added_new_rule_count = $addedNewRules
-        utc                  = [DateTime]::UtcNow.ToString('o')
+        synced                    = $true
+        tun_alias                 = $nicInfo.tun_name
+        physical_nics             = $livePhys
+        updated_rule_count        = $existingRules.Count
+        added_new_exe_count       = $newExes.Count
+        added_new_rule_count      = $addedNewRules
+        tun_mixed_inbound_allowed = $tunMixedInboundOk
+        tun_nud_disabled          = [bool]$tunHardenRes.nud_disabled
+        tun_fake_ip_route_ok      = [bool]$tunHardenRes.fake_ip_route_ok
+        utc                       = [DateTime]::UtcNow.ToString('o')
     } 'interfaces-synced.json'
     Write-Output (Get-Content (Join-Path $run 'interfaces-synced.json') -Raw)
     exit 0
@@ -578,6 +720,15 @@ if ($Mode -eq 'apply') {
         $publicRanges = Get-PublicIPv4Ranges
         $blockRuleCount = New-ClaudeGuardRulesForExecutables $protectedExes $phys $publicRanges
 
+        # Allow Mihomo TUN mixed-stack local inbound TCP (198.18.0.0/15 -> 198.18.0.1, zero physical NIC exposure)
+        # and harden Meta TUN NUD + 198.18.0.0/15 route so Public firewall profile never drops TUN TCP (WFP 5157).
+        $coreExePath = Resolve-ProxyCoreExePath $CoreProcessName $run $globalStateDir
+        if ($coreExePath) {
+            Set-Content -LiteralPath (Join-Path $globalStateDir 'core-exe.txt') -Value $coreExePath -Encoding UTF8
+        }
+        $tunMixedInboundOk = Ensure-MihomoTunMixedInboundRule $coreExePath
+        $tunHardenRes = Harden-TunInterfaceRouting $nicInfo.tun_adapter
+
         # Keep DefaultOutboundAction = Allow so domestic apps & P2P UDP remote control work 100% natively,
         # while explicit Outbound Block rules strictly lock Claude, browsers, Node/Bun & AI IDEs on $phys!
         Set-NetFirewallProfile -PolicyStore PersistentStore -Profile Domain,Private,Public `
@@ -591,7 +742,7 @@ if ($Mode -eq 'apply') {
             Save-Json $envBefore 'environment-before.private.json'
             [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $ProxyUrl, 'User')
             [Environment]::SetEnvironmentVariable('HTTP_PROXY', $ProxyUrl, 'User')
-            [Environment]::SetEnvironmentVariable('NO_PROXY', 'localhost,127.0.0.1,::1', 'User')
+            [Environment]::SetEnvironmentVariable('NO_PROXY', (Merge-NoProxyValue ([string]$envBefore['NO_PROXY'])), 'User')
         }
 
         if ($LockdownHyperV) {
@@ -633,14 +784,17 @@ if ($Mode -eq 'apply') {
 
         Assert-IPv6Guard
         Save-Json @{
-            applied             = $true
-            guard_mode          = 'claude-scoped'
-            default_outbound    = 'Allow'
-            protected_exe_count = $protectedExes.Count
-            block_rule_count    = $blockRuleCount
-            physical_nic_count  = $phys.Count
-            watchdog_seconds    = $WatchdogSeconds
-            utc                 = [DateTime]::UtcNow.ToString('o')
+            applied                   = $true
+            guard_mode                = 'claude-scoped'
+            default_outbound          = 'Allow'
+            protected_exe_count       = $protectedExes.Count
+            block_rule_count          = $blockRuleCount
+            physical_nic_count        = $phys.Count
+            tun_mixed_inbound_allowed = $tunMixedInboundOk
+            tun_nud_disabled          = [bool]$tunHardenRes.nud_disabled
+            tun_fake_ip_route_ok      = [bool]$tunHardenRes.fake_ip_route_ok
+            watchdog_seconds          = $WatchdogSeconds
+            utc                       = [DateTime]::UtcNow.ToString('o')
         } 'applied.json'
         Write-Output (Get-Content (Join-Path $run 'applied.json') -Raw)
     } catch {
@@ -656,15 +810,26 @@ if ($Mode -eq 'verify') {
     $activeGroupBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Group $GroupName -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' })
     $primaryBlocks = @($activeGroupBlocks | Where-Object { $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' })
+    $guardedPrograms = @()
+    foreach ($pb in $primaryBlocks) {
+        $af = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $pb -ErrorAction SilentlyContinue
+        if ($af -and $af.Program -and ($guardedPrograms -notcontains $af.Program)) {
+            $guardedPrograms += $af.Program
+        }
+    }
+    $tunMixedIn = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-Allow-Mihomo-TUN-Mixed-Inbound' -ErrorAction SilentlyContinue
+    $tunMixedInOk = [bool]($tunMixedIn -and $tunMixedIn.Enabled -eq 'True' -and $tunMixedIn.Action -eq 'Allow' -and $tunMixedIn.Direction -eq 'Inbound')
 
     $summary = [pscustomobject]@{
-        guard_mode                 = 'claude-scoped'
-        all_profiles_enabled       = (@($profiles | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0)
-        default_outbound_allow     = (@($profiles | Where-Object { $_.DefaultOutboundAction -eq 'Block' }).Count -eq 0)
-        claude_guard_block_count   = $primaryBlocks.Count
-        total_guard_rule_count     = $activeGroupBlocks.Count
-        ipv6_guard_active          = (-not $SkipIPv6Prerequisite)
-        utc                        = [DateTime]::UtcNow.ToString('o')
+        guard_mode                    = 'claude-scoped'
+        all_profiles_enabled          = (@($profiles | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0)
+        default_outbound_allow        = (@($profiles | Where-Object { $_.DefaultOutboundAction -eq 'Block' }).Count -eq 0)
+        claude_guard_block_count      = $primaryBlocks.Count
+        total_guard_rule_count        = $activeGroupBlocks.Count
+        guarded_programs              = @($guardedPrograms | Sort-Object)
+        tun_mixed_inbound_rule_active = $tunMixedInOk
+        ipv6_guard_active             = (-not $SkipIPv6Prerequisite)
+        utc                           = [DateTime]::UtcNow.ToString('o')
     }
     Save-Json $summary 'verification.json'
     $summary | ConvertTo-Json -Depth 5

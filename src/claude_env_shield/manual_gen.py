@@ -286,7 +286,8 @@ def generate_manual_html(
           <h2>2. 日常使用操作指南</h2>
           <p>日常浏览国内网站可使用普通浏览器；登录或使用 <code>claude.ai</code> 时，务必通过隔离槽位或 CC Cage 隔离环境打开，严禁在微信/国产内置浏览器中登录。</p>
           {_cmd_block("启动隔离英文原生 Chrome 槽位（自动禁用非代理 WebRTC UDP 与定位）", f"ces browser launch --slot {slot} --lang en-US", copy_lbl)}
-          {_cmd_block("运行完整 0-100 实时体检（含代理、STUN、DNS、QUIC、IPv6 探针）", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
+          {_cmd_block("日常在用账号体检（保留当前活跃 Claude 会话，不误扣残留分）", f"ces doctor --target-slot {slot} --skip-residue-check --run-probes", copy_lbl)}
+          {_cmd_block("封号重置 / 注册新号前严格零残留全项体检（请先关闭 Claude 与 IDE）", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
           {_cmd_block("打开本地暗色可视化控制台（仅监听 127.0.0.1，只读安全）", "ces ui --open", copy_lbl)}
           {_cmd_block("安全版方案 A 区域对齐（不改 SystemLocale，国产旧软件零乱码）与浏览器语言对齐", cmd_align_bundle, copy_lbl)}
           {_cmd_block("刷新终端 PATH 并核对 CES 版本", shell_refresh_cmd, copy_lbl)}
@@ -330,6 +331,10 @@ def generate_manual_html(
           <details>
             <summary>Windows 上同时开 Clash TUN 和 CC Cage 时，Cage 内置 TCP 节点超时？</summary>
             <p>CC Cage 为避免宿主 TUN 改写出口，会将内置 Mihomo 直接绑定物理网卡，可能与 Windows 宿主 TUN 路由冲突。使用 CC Cage 模式时请将宿主 Clash 切为仅开「系统代理」（关 TUN），或改走纯 CC Cage 模式。</p>
+          </details>
+          <details>
+            <summary>Windows 上 Clash 开启 TUN（<code>stack: mixed</code>）后出现 <code>198.18.x.x</code> 超时或 Meta 路由 <code>Dead/Probe</code>？</summary>
+            <p>Windows 默认将 <code>Meta</code> Wintun 虚拟网卡划入 <code>Public</code> 防火墙配置（默认入站拒绝），可能直接丢弃 <code>verge-mihomo.exe</code> 在 <code>mixed</code> 栈下的本机 TUN TCP 入站包（WFP Event ID 5157），导致死网关检测把 <code>198.18.0.2</code> 标为 <code>Unreachable</code>。<strong>解法</strong>：管理员运行 <code>v1.4.2+</code> 的 <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield"</code>（自动放行仅限 <code>198.18.0.0/15 -&gt; 198.18.0.1</code> 的本机 TUN 入站规则、关闭 Meta NUD 并补齐 <code>198.18.0.0/15</code> 路由），再在 Clash 中开关一次 TUN 重建虚拟网卡即可。</p>
           </details>
           <details>
             <summary>为什么 TCP-only 节点的 STUN UDP 探针显示超时，但得分仍是 100？</summary>
@@ -418,7 +423,8 @@ def generate_manual_html(
         <section id="sec-daily" class="card searchable">
           <h2>2. Daily Operations</h2>
           {_cmd_block("Launch isolated native Chrome slot (WebRTC non-proxied UDP & geolocation disabled)", f"ces browser launch --slot {slot} --lang en-US", copy_lbl)}
-          {_cmd_block("Run full 0-100 health score with live probes", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
+          {_cmd_block("Daily active-session health check (skips active Claude session residue penalty)", f"ces doctor --target-slot {slot} --skip-residue-check --run-probes", copy_lbl)}
+          {_cmd_block("Pre-registration / post-ban strict zero-residue health check (close Claude first)", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
           {_cmd_block("Open local 127.0.0.1 read-only Web Dashboard", "ces ui --open", copy_lbl)}
           {_cmd_block("Safe Plan-A locale alignment (preserves Windows SystemLocale) & browser language alignment", cmd_align_bundle, copy_lbl)}
           {_cmd_block("Refresh shell PATH and verify CLI", shell_refresh_cmd, copy_lbl)}
@@ -446,6 +452,10 @@ def generate_manual_html(
           <details open>
             <summary><code>claude.ai/magic-link</code> shows "Couldn't complete sign-in / try a different browser"</summary>
             <p>Usually caused by Outlook Safe Links pre-scanning single-use tokens, strict browser tracking shields dropping auth cookies, or exit IP reputation. Enter the 6-digit email verification code manually instead of clicking the link, disable tracking shields on <code>claude.ai</code>, or test with <code>ces browser launch --slot slot-a</code>.</p>
+          </details>
+          <details>
+            <summary>Windows Clash TUN (<code>stack: mixed</code>) shows <code>198.18.x.x</code> timeouts or Meta route <code>Dead/Probe</code></summary>
+            <p>Windows classifies the <code>Meta</code> Wintun adapter under the <code>Public</code> firewall profile (default inbound Block), which can drop Mihomo's local TUN TCP packets (WFP Event ID 5157) and trigger NUD dead-gateway failover. Run <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield"</code> as Administrator (creates scoped local-only <code>CES-Allow-Mihomo-TUN-Mixed-Inbound</code>, disables Meta NUD, and adds the <code>198.18.0.0/15</code> route), then toggle Clash TUN Off -&gt; On once.</p>
           </details>
           <details>
             <summary>Windows Clash TUN conflicts with CC Cage TCP proxy nodes</summary>

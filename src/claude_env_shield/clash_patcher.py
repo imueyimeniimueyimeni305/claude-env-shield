@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -653,6 +654,17 @@ def hot_harden_clash_verge(
     modified: List[str] = []
     pre_proxy_port: Optional[int] = None
     pre_proxy_ok = False
+    prev_tun_stack: Optional[str] = None
+    prev_tun_strict: Optional[bool] = None
+    try:
+        rt_snap = load_yaml_file(Path(discovered["runtime_yaml"]), allow_empty=True)
+        rt_snap_tun = rt_snap.get("tun") or {}
+        if isinstance(rt_snap_tun, dict):
+            prev_tun_stack = str(rt_snap_tun.get("stack") or "").strip().lower() or None
+            if "strict-route" in rt_snap_tun:
+                prev_tun_strict = bool(rt_snap_tun.get("strict-route"))
+    except Exception:
+        pass
     if hot_reload and client is None and not skip_connectivity_check:
         try:
             rt_pre = load_yaml_file(Path(discovered["runtime_yaml"]))
@@ -797,6 +809,24 @@ def hot_harden_clash_verge(
                         "(common in FlClash or controller-disabled Mihomo). Hardened files were saved safely; "
                         "reload or restart your proxy client to activate them."
                     )
+
+            if reloaded and sys.platform == "win32":
+                try:
+                    rt_new = load_yaml_file(rt_path, allow_empty=True)
+                    new_tun = rt_new.get("tun") or {}
+                    new_stack = str(new_tun.get("stack") or "").strip().lower() or None
+                    new_strict = bool(new_tun.get("strict-route")) if "strict-route" in new_tun else None
+                    if (prev_tun_stack and new_stack and prev_tun_stack != new_stack) or (
+                        prev_tun_strict is not None and new_strict is not None and prev_tun_strict != new_strict
+                    ):
+                        summary["warnings"].append(
+                            f"Windows TUN parameters changed during hot-reload (stack: {prev_tun_stack} -> {new_stack}, "
+                            f"strict-route: {prev_tun_strict} -> {new_strict}). Toggle TUN Off -> On once in Clash Verge Rev "
+                            "to cleanly rebuild Wintun and run `ipv4-guard.ps1 -Mode sync-interfaces` so Public-profile firewall "
+                            "allows local TUN mixed-stack TCP (198.18.0.0/15 -> 198.18.0.1)."
+                        )
+                except Exception:
+                    pass
 
         # 4. Post-reload live connectivity self-check: if proxy worked BEFORE harden and broke AFTER reload,
         #    immediately raise so the except block restores the backup and reloads the working config!
