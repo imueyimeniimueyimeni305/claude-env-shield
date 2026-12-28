@@ -67,7 +67,7 @@ def default_browser_profiles_dir(home: Optional[Path] = None) -> Path:
 
 
 def find_browser_executable(browser: str = "chrome", platform_name: Optional[str] = None) -> Optional[Path]:
-    """Locate native Chrome or Edge executable across Windows, macOS, and Linux."""
+    """Locate native Chrome, Edge, or Firefox executable across Windows, macOS, and Linux."""
     plat = platform_name or sys.platform
     name = browser.lower().strip()
     candidates: List[Path] = []
@@ -87,13 +87,27 @@ def find_browser_executable(browser: str = "chrome", platform_name: Optional[str
                 pfx86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
                 pf / "Microsoft" / "Edge" / "Application" / "msedge.exe",
             ]
+        elif name == "firefox":
+            candidates = [
+                pf / "Mozilla Firefox" / "firefox.exe",
+                pfx86 / "Mozilla Firefox" / "firefox.exe",
+                local / "Mozilla Firefox" / "firefox.exe",
+            ]
     elif plat == "darwin":
         if name == "chrome":
             candidates = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
         elif name == "edge":
             candidates = [Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")]
+        elif name == "firefox":
+            candidates = [Path("/Applications/Firefox.app/Contents/MacOS/firefox")]
     else:
-        for cmd in (["google-chrome", "chromium", "chromium-browser"] if name == "chrome" else ["microsoft-edge"]):
+        if name == "chrome":
+            cmd_list = ["google-chrome", "chromium", "chromium-browser"]
+        elif name == "firefox":
+            cmd_list = ["firefox", "firefox-esr"]
+        else:
+            cmd_list = ["microsoft-edge"]
+        for cmd in cmd_list:
             found = shutil.which(cmd)
             if found:
                 candidates.append(Path(found))
@@ -219,6 +233,85 @@ def prepare_isolated_profile(
     return profile_root
 
 
+def prepare_isolated_firefox_profile(
+    slot: str,
+    *,
+    lang: str = "en-US",
+    proxy_url: Optional[str] = None,
+    force_webrtc_proxy_policy: bool = False,
+    profiles_root: Optional[Path] = None,
+) -> Path:
+    """Create and harden an isolated Firefox profile directory with anti-leak user.js.
+
+    Provides a clean Gecko/SpiderMonkey/NSS engine alternative whenever Chromium hits
+    stateless Sift/hCaptcha fingerprint caching. Enforces target language, blocks HTML5
+    geolocation, disables built-in DoH (network.trr.mode=5) & QUIC/HTTP3, and pins explicit
+    HTTP/SOCKS5 proxy settings when requested.
+    """
+    clean = slot.strip()
+    if not clean or any(ch in clean for ch in "/\\:*?\"<>| ") or clean in (".", ".."):
+        raise ValueError(f"Invalid browser slot name: {slot!r}")
+
+    root = profiles_root or default_browser_profiles_dir()
+    profile_root = root / clean
+    profile_root.mkdir(parents=True, exist_ok=True)
+
+    base_lang = lang.split("-")[0]
+    lang_list = f"{lang}, {base_lang}" if base_lang and base_lang != lang else lang
+    lines = [
+        "// Managed by claude-env-shield isolated Firefox slot",
+        f'user_pref("intl.accept_languages", {json.dumps(lang_list)});',
+        f'user_pref("intl.locale.requested", {json.dumps(lang)});',
+        'user_pref("geo.enabled", false);',
+        'user_pref("network.trr.mode", 5);',
+        'user_pref("network.http.http3.enable", false);',
+        f'user_pref("media.peerconnection.ice.proxy_only", {"true" if force_webrtc_proxy_policy else "false"});',
+        'user_pref("browser.shell.checkDefaultBrowser", false);',
+        'user_pref("datareporting.healthreport.uploadEnabled", false);',
+        'user_pref("toolkit.telemetry.enabled", false);',
+    ]
+
+    cleaned_proxy = (proxy_url or "").strip()
+    if cleaned_proxy and not cleaned_proxy.lower().startswith("direct"):
+        parse_src = cleaned_proxy if "://" in cleaned_proxy else f"http://{cleaned_proxy}"
+        parsed = urllib.parse.urlparse(parse_src)
+        if parsed.username or parsed.password:
+            raise ValueError("Firefox isolated profile does not embed proxy credentials; use a local auth-free forwarder.")
+        phost = parsed.hostname or "127.0.0.1"
+        pport = int(parsed.port or (1080 if parsed.scheme.startswith("socks") else 7898))
+        lines.append('user_pref("network.proxy.type", 1);')
+        lines.append('user_pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1");')
+        if parsed.scheme.lower().startswith("socks"):
+            lines.append(f'user_pref("network.proxy.socks", {json.dumps(phost)});')
+            lines.append(f'user_pref("network.proxy.socks_port", {pport});')
+            lines.append('user_pref("network.proxy.socks_version", 5);')
+            lines.append('user_pref("network.proxy.socks_remote_dns", true);')
+        else:
+            lines.append(f'user_pref("network.proxy.http", {json.dumps(phost)});')
+            lines.append(f'user_pref("network.proxy.http_port", {pport});')
+            lines.append(f'user_pref("network.proxy.ssl", {json.dumps(phost)});')
+            lines.append(f'user_pref("network.proxy.ssl_port", {pport});')
+            lines.append('user_pref("network.proxy.share_proxy_settings", true);')
+    else:
+        lines.append('user_pref("network.proxy.type", 0);')
+
+    atomic_write_text(profile_root / "user.js", "\n".join(lines) + "\n")
+    return profile_root
+
+
+def build_isolated_firefox_launch_command(
+    *,
+    executable: Path,
+    profile_dir: Path,
+    url: Optional[str] = "https://claude.ai",
+) -> List[str]:
+    """Build native isolated Firefox launch command (-no-remote -profile <dir>)."""
+    args = [str(executable), "-no-remote", "-profile", str(profile_dir)]
+    if url:
+        args.append(url)
+    return args
+
+
 def _is_profile_dir_in_use(profile_dir: Path) -> bool:
     """Detect whether an existing Chromium process is already using profile_dir (safely cleaning stale same-host locks)."""
     if sys.platform != "win32":
@@ -261,7 +354,7 @@ def _is_profile_dir_in_use(profile_dir: Path) -> bool:
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" "
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='firefox.exe'\" "
                 "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine",
             ],
             capture_output=True,
@@ -474,18 +567,36 @@ def launch_isolated_browser(
                     "or pass --allow-tz-mismatch to override."
                 )
 
-    pdir = prepare_isolated_profile(clean_slot, lang=eff_lang, profiles_root=profiles_root or default_browser_profiles_dir(home))
-    eff_resolver_rules = host_resolver_rules if host_resolver_rules is not None else _build_default_host_resolver_rules(chromium_proxy_url)
-    cmd = build_isolated_launch_command(
-        executable=exe,
-        profile_dir=pdir,
-        proxy_url=chromium_proxy_url,
-        lang=eff_lang,
-        url=url,
-        force_webrtc_proxy_policy=force_webrtc_proxy_policy,
-        host_resolver_rules=eff_resolver_rules,
-        platform_name=plat,
-    )
+    is_firefox = browser.lower().strip() == "firefox"
+    if is_firefox:
+        warnings.append(
+            "Firefox isolated slot uses clean Gecko/SpiderMonkey/NSS fingerprints. Keep any Firefox built-in VPN icon OFF so traffic stays on your pinned residential exit."
+        )
+        pdir = prepare_isolated_firefox_profile(
+            clean_slot,
+            lang=eff_lang,
+            proxy_url=proxy_url,
+            force_webrtc_proxy_policy=force_webrtc_proxy_policy,
+            profiles_root=profiles_root or default_browser_profiles_dir(home),
+        )
+        cmd = build_isolated_firefox_launch_command(
+            executable=exe,
+            profile_dir=pdir,
+            url=url,
+        )
+    else:
+        pdir = prepare_isolated_profile(clean_slot, lang=eff_lang, profiles_root=profiles_root or default_browser_profiles_dir(home))
+        eff_resolver_rules = host_resolver_rules if host_resolver_rules is not None else _build_default_host_resolver_rules(chromium_proxy_url)
+        cmd = build_isolated_launch_command(
+            executable=exe,
+            profile_dir=pdir,
+            proxy_url=chromium_proxy_url,
+            lang=eff_lang,
+            url=url,
+            force_webrtc_proxy_policy=force_webrtc_proxy_policy,
+            host_resolver_rules=eff_resolver_rules,
+            platform_name=plat,
+        )
     launch_env = dict(os.environ)
     if eff_tz:
         launch_env["TZ"] = eff_tz

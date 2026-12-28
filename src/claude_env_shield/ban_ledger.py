@@ -323,10 +323,11 @@ HUMAN_SIGN_OFF_CHECKLIST: Sequence[str] = (
     "Using a BRAND-NEW payment method (different card/BIN/billing name/Apple Pay/Google Pay & matching billing region — never a card previously declined or linked to a banned Stripe customer).",
     "Using a BRAND-NEW clean non-VoIP phone number for SMS verification.",
     "Revoked old OAuth sessions / logged out of all devices on any previous claude.ai account.",
+    "NEVER pipe a personal Claude Pro/Max OAuth or session token into a third-party/VPS reverse proxy or multi-user API relay, and ALWAYS open claude.ai via your isolated CES browser slot (Chrome or Firefox) — never daily multi-profile Chrome.",
     "Confirmed OS physical Location Services are OFF and NEVER open claude.ai inside domestic/embedded browsers (WeChat, 360, QQ, Quark, Sogou).",
 )
 
-# Doctor finding codes that represent ADVISORY warnings (v1.2.3: location services & running game boosters are HARD!)
+# Doctor finding codes that represent ADVISORY warnings (v1.5.0: clock skew, STUN fallthrough & ipapi.is abuser/proxy flags are HARD!)
 _ADVISORY_DOCTOR_FINDINGS = frozenset(
     {
         "os_ui_or_system_locale_mismatch",
@@ -340,6 +341,7 @@ _ADVISORY_DOCTOR_FINDINGS = frozenset(
         "banned_egress_subnet24_reused",
         "webrtc_stun_unreachable",
         "egress_metadata_unavailable",
+        "egress_ip_shared_pool_abused",
     }
 )
 

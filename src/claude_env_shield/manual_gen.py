@@ -286,6 +286,8 @@ def generate_manual_html(
           <h2>2. 日常使用操作指南</h2>
           <p>日常浏览国内网站可使用普通浏览器；登录或使用 <code>claude.ai</code> 时，务必通过隔离槽位或 CC Cage 隔离环境打开，严禁在微信/国产内置浏览器中登录。</p>
           {_cmd_block("启动隔离英文原生 Chrome 槽位（自动禁用非代理 WebRTC UDP 与定位）", f"ces browser launch --slot {slot} --lang en-US", copy_lbl)}
+          {_cmd_block("启动隔离英文原生 Firefox 槽位（Chromium 连续 403 / 指纹污染时的干净 Gecko/NSS 引擎）", f"ces browser launch --slot {slot}-ff --browser firefox --lang en-US", copy_lbl)}
+          {_cmd_block("免 UDP/123 NTP 一键 HTTP/HTTPS 校准系统 UTC 时钟（根治 VLESS Timeout/Error 与 hCaptcha 403）", "ces align --sync-clock --apply", copy_lbl)}
           {_cmd_block("日常在用账号体检（保留当前活跃 Claude 会话，不误扣残留分）", f"ces doctor --target-slot {slot} --skip-residue-check --run-probes", copy_lbl)}
           {_cmd_block("封号重置 / 注册新号前严格零残留全项体检（请先关闭 Claude 与 IDE）", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
           {_cmd_block("打开本地暗色可视化控制台（仅监听 127.0.0.1，只读安全）", "ces ui --open", copy_lbl)}
@@ -314,6 +316,7 @@ def generate_manual_html(
 
         <section id="sec-reset" class="card searchable">
           <h2>4. 残留清理、注册新号 3 步硬门禁与封号 6 步重建流程</h2>
+          <div class="callout warn"><strong>100 分也救不了的 4 条服务端封号红线：</strong>① 严禁把个人 Pro/Max 订阅号的 OAuth/Session 接入第三方或自建 VPS 中转/反代池；② 严禁复用被多人共享打脏的家宽 IP（注册前确认 Google 无 <code>/sorry</code> 验证码且 <code>ipapi.is</code> 未 429）；③ 务必通过上面的隔离槽位快捷方式（Chrome 或 Firefox）打开 Claude，严禁在混杂多个 Google Profile 的日常 Chrome 中混用；④ 成品号/高危虚拟卡 BIN/跨设备异地跳 IP 属于服务端硬扫雷区。</div>
           <p>旧号被封后，务必先在封号代理仍连通时执行 <code>reset-wizard</code>，让 <code>~/.ces-state/ban-ledger.json</code> 记录旧 IP 的 <code>/32</code> 与 <code>/24</code> 脱敏哈希，再切换全新住宅 IP。</p>
           {_cmd_block("第 1 步：关闭 Claude、IDE 与所有浏览器后执行封号一键深度清理", "ces reset-wizard --banned-slot slot-old --purge-all-claude-dir --apply", copy_lbl)}
           {_cmd_block("第 2 步：在代理客户端（或 CC Cage）切换全新住宅 IP，再对齐时区与确认 Git 邮箱", cmd_reset_step2, copy_lbl)}
@@ -325,8 +328,8 @@ def generate_manual_html(
           <h2>5. 401/403/429/529 自动分诊与故障排查 FAQ</h2>
           {_cmd_block("按 HTTP 状态码自动结合本机探针输出排查清单", "ces triage --code 403 --run-probes", copy_lbl)}
           <details open>
-            <summary>登录时 <code>claude.ai/magic-link</code> 提示 "Couldn't complete sign-in / try a different browser"？</summary>
-            <p>高频原因：① Outlook/Hotmail Safe Links 后台预扫提前消耗了一次性链接；② Firefox 地址栏盾牌（增强跟踪保护）或扩展拦掉了校验 Cookie/Cloudflare 脚本；③ 出口 IP 或浏览器环境被风控软拒。<strong>解法</strong>：优先填邮件里的 6 位验证码（别直接点链接），关掉当前站点的跟踪保护盾牌，或换 <code>ces browser launch --slot slot-a</code> 原生 Chrome 对照验证。</p>
+            <summary>登录时 <code>claude.ai/magic-link</code> 提示 "Couldn't complete sign-in / try a different browser" 或 VLESS 突然 <code>Timeout/Error</code>？</summary>
+            <p>高频原因：① <strong>系统时钟漂移</strong>（UDP/123 NTP 被禁后硬件时钟慢/快超过 5 秒会导致 hCaptcha 403，偏差数分钟会导致 VLESS/Reality 直接 <code>Timeout/Error</code>）→ 先跑 <code>ces align --sync-clock --apply</code>；② <strong>Chromium 无 Cookie 指纹连败污染</strong>（Chrome 重装清完 Cookie 仍 403）→ 关掉 <code>F12</code> DevTools，换 <code>ces browser launch --slot slot-ff --browser firefox</code>（保持 Firefox 自带 VPN 关闭）；③ Outlook Safe Links 预扫或跨窗口点击 → 优先手输 6 位验证码。</p>
           </details>
           <details>
             <summary>Windows 上同时开 Clash TUN 和 CC Cage 时，Cage 内置 TCP 节点超时？</summary>
@@ -423,6 +426,8 @@ def generate_manual_html(
         <section id="sec-daily" class="card searchable">
           <h2>2. Daily Operations</h2>
           {_cmd_block("Launch isolated native Chrome slot (WebRTC non-proxied UDP & geolocation disabled)", f"ces browser launch --slot {slot} --lang en-US", copy_lbl)}
+          {_cmd_block("Launch isolated native Firefox slot (clean Gecko/NSS engine when Chromium hits Sift/hCaptcha 403s)", f"ces browser launch --slot {slot}-ff --browser firefox --lang en-US", copy_lbl)}
+          {_cmd_block("Zero-NTP HTTP/HTTPS UTC clock calibration (fixes VLESS Timeout/Error & hCaptcha 403 when UDP/123 is blocked)", "ces align --sync-clock --apply", copy_lbl)}
           {_cmd_block("Daily active-session health check (skips active Claude session residue penalty)", f"ces doctor --target-slot {slot} --skip-residue-check --run-probes", copy_lbl)}
           {_cmd_block("Pre-registration / post-ban strict zero-residue health check (close Claude first)", f"ces doctor --target-slot {slot} --run-probes", copy_lbl)}
           {_cmd_block("Open local 127.0.0.1 read-only Web Dashboard", "ces ui --open", copy_lbl)}
@@ -440,6 +445,7 @@ def generate_manual_html(
 
         <section id="sec-reset" class="card searchable">
           <h2>4. Residue Cleanup &amp; Post-Ban 6-Step Rebuild</h2>
+          <div class="callout warn"><strong>4 Server-Side Ban Red Lines (Even at 100/100):</strong> (1) Never pipe a personal Pro/Max OAuth/session token into a VPS/multi-user API relay; (2) Never reuse a shared/dirty residential pool IP (verify zero Google <code>/sorry</code> walls and zero <code>ipapi.is</code> 429s); (3) Always open Claude inside your isolated slot (Chrome or Firefox), never daily multi-profile Chrome; (4) Purchased accounts, risky virtual card BINs, and cross-device IP jumps trigger hard server-side bans.</div>
           {_cmd_block("Step 1: Close Claude, IDEs & browsers, record banned IP hash, and wipe host residues", "ces reset-wizard --banned-slot slot-old --purge-all-claude-dir --apply", copy_lbl)}
           {_cmd_block("Step 2: Rotate to a fresh residential IP (different /24), align timezone & verify Git email", cmd_reset_step2, copy_lbl)}
           {_cmd_block("Step 3: Shred plaintext backups, empty OS Trash, and pass hard preflight gate", cmd_reset_step3, copy_lbl)}
@@ -450,8 +456,8 @@ def generate_manual_html(
           <h2>5. Error Triage (401/403/429/529) &amp; Troubleshooting FAQ</h2>
           {_cmd_block("Automated HTTP error triage with live probes", "ces triage --code 403 --run-probes", copy_lbl)}
           <details open>
-            <summary><code>claude.ai/magic-link</code> shows "Couldn't complete sign-in / try a different browser"</summary>
-            <p>Usually caused by Outlook Safe Links pre-scanning single-use tokens, strict browser tracking shields dropping auth cookies, or exit IP reputation. Enter the 6-digit email verification code manually instead of clicking the link, disable tracking shields on <code>claude.ai</code>, or test with <code>ces browser launch --slot slot-a</code>.</p>
+            <summary><code>claude.ai/magic-link</code> shows "Couldn't complete sign-in" or VLESS suddenly shows <code>Timeout/Error</code></summary>
+            <p>Check (1) <strong>OS UTC clock drift</strong> (blocking UDP/123 NTP causes hardware clock drift; &gt;5s triggers hCaptcha 403 and minutes of drift break VLESS/Reality — run <code>ces align --sync-clock --apply</code>); (2) <strong>Chromium stateless fingerprint caching</strong> — close DevTools (F12) and switch to an isolated Firefox engine via <code>ces browser launch --slot slot-ff --browser firefox</code> (keep built-in VPN OFF); (3) Outlook Safe Links pre-scanning — type the 6-digit email code manually.</p>
           </details>
           <details>
             <summary>Windows Clash TUN (<code>stack: mixed</code>) shows <code>198.18.x.x</code> timeouts or Meta route <code>Dead/Probe</code></summary>

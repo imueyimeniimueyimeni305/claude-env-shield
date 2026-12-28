@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.4.3).
+  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.5.0).
 
 .DESCRIPTION
   Deploys ONE unified, zero-friction, fail-closed standard for any Windows PC

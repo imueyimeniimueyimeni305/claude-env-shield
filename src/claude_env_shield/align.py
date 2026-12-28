@@ -445,6 +445,125 @@ def align_os_locale(
     }
 
 
+def sync_os_clock_via_http(
+    *,
+    proxy_url: Optional[str] = "direct",
+    apply: bool = False,
+    min_skew_seconds: float = 1.5,
+    platform_name: Optional[str] = None,
+    probe_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Calibrate OS UTC system clock via HTTP/HTTPS Date headers (zero UDP/123 NTP required).
+
+    Fixes VLESS/Reality Timeout/Error and hCaptcha/Cloudflare 403s caused by hardware RTC drift
+    when NTP UDP/123 is blocked. Always calls [TimeZoneInfo]::ClearCachedData() on Windows so
+    recent timezone changes never trigger stale .NET timezone-cache jumps.
+    """
+    from .probes import probe_clock_skew
+
+    plat = platform_name or sys.platform
+    probe = dict(probe_override) if probe_override is not None else probe_clock_skew(proxy_url=proxy_url)
+    if not probe.get("ok") or not probe.get("server_utc_iso"):
+        return {
+            "applied": False,
+            "ok": False,
+            "platform": plat,
+            "status": "clock_probe_unavailable",
+            "probe": probe,
+        }
+
+    spread = probe.get("consensus_spread_seconds")
+    if isinstance(spread, (int, float)) and probe.get("samples_collected", 0) >= 2 and spread > 10.0:
+        return {
+            "applied": False,
+            "ok": False,
+            "platform": plat,
+            "status": "clock_sources_disagree",
+            "note": f"HTTP Date headers differed by {spread}s across sources (possible captive portal); refusing to alter OS clock.",
+            "probe": probe,
+        }
+
+    abs_skew = float(probe.get("abs_skew_seconds") or 0.0)
+    skew_s = float(probe.get("skew_seconds") or 0.0)
+    target_iso = str(probe["server_utc_iso"])
+
+    if abs_skew <= min_skew_seconds:
+        return {
+            "applied": False,
+            "ok": True,
+            "already_synced": True,
+            "platform": plat,
+            "skew_seconds": skew_s,
+            "abs_skew_seconds": abs_skew,
+            "server_utc_iso": target_iso,
+            "sources": probe.get("sources") or [],
+        }
+
+    if plat == "win32":
+        ps_cmd = (
+            "[TimeZoneInfo]::ClearCachedData(); "
+            f"$utc = [DateTimeOffset]::Parse('{target_iso}').UtcDateTime; "
+            "Set-Date -Date $utc.ToLocalTime(); "
+            "[DateTime]::UtcNow.ToString('o')"
+        )
+        if not apply:
+            return {
+                "applied": False,
+                "ok": True,
+                "dry_run": True,
+                "platform": "win32",
+                "requires_admin": True,
+                "skew_seconds": skew_s,
+                "abs_skew_seconds": abs_skew,
+                "target_utc_iso": target_iso,
+                "command": ps_cmd,
+                "note": "Dry-run only. Re-run with --apply in Administrator PowerShell to sync OS clock without UDP/123 NTP.",
+            }
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to set Windows system clock (Administrator privileges required; exit {proc.returncode}): {proc.stderr.strip()}"
+            )
+        return {
+            "applied": True,
+            "ok": True,
+            "platform": "win32",
+            "skew_before_seconds": skew_s,
+            "target_utc_iso": target_iso,
+            "after_utc_iso": proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else target_iso,
+            "sources": probe.get("sources") or [],
+        }
+
+    # macOS / Linux POSIX `date -u` format (YYYY-MM-DD HH:MM:SS for GNU/Linux; mmddHHMMYYYY.SS for BSD/macOS)
+    if plat == "darwin":
+        # target_iso is YYYY-MM-DDTHH:MM:SSZ -> BSD date -u mmddHHMMYYYY.SS
+        yyyy, mm, dd = target_iso[0:4], target_iso[5:7], target_iso[8:10]
+        hh, mi, ss = target_iso[11:13], target_iso[14:16], target_iso[17:19]
+        bsd_arg = f"{mm}{dd}{hh}{mi}{yyyy}.{ss}"
+        cmd_str = f"sudo date -u {bsd_arg}"
+    else:
+        gnu_arg = target_iso.replace("T", " ").rstrip("Z")
+        cmd_str = f"sudo date -u -s '{gnu_arg}'"
+
+    return {
+        "applied": False,
+        "ok": True,
+        "mode": "guided",
+        "platform": plat,
+        "requires_root": True,
+        "skew_seconds": skew_s,
+        "abs_skew_seconds": abs_skew,
+        "target_utc_iso": target_iso,
+        "command": cmd_str,
+        "note": "Run the command above with sudo to calibrate OS UTC clock without UDP/123 NTP.",
+    }
+
+
 def _detect_install_method(exe_path: str) -> str:
     low = exe_path.lower().replace("\\", "/")
     if "/.bun/" in low or "bun" in low:

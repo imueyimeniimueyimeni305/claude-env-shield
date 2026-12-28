@@ -825,7 +825,46 @@ def inspect_clash_runtime_state(
         not (ns.startswith("https://") or ns.startswith("tls://")) or "#" not in ns
         for ns in dns_nameservers
     )
-    has_quic_reject = any("UDP" in r and "443" in r and "REJECT" in r for r in rt_rules)
+    has_quic_reject = any(
+        ("UDP" in r and "443" in r and "REJECT" in r)
+        or bool(re.match(r"^NETWORK\s*,\s*UDP\s*,\s*REJECT(?:-DROP)?\b", r))
+        for r in rt_rules
+    )
+
+    # Check if any proxy referenced by residential_group explicitly disables UDP (`udp: false`),
+    # in which case Mihomo skips UDP rules targeting that group and falls through to Layer 5 DIRECT!
+    proxies_by_name: Dict[str, Dict[str, Any]] = {
+        str(p.get("name")): p
+        for p in (rt_cfg.get("proxies") or [])
+        if isinstance(p, dict) and p.get("name")
+    }
+    groups_by_name: Dict[str, Dict[str, Any]] = {
+        str(g.get("name")): g
+        for g in (rt_cfg.get("proxy-groups") or [])
+        if isinstance(g, dict) and g.get("name")
+    }
+    res_udp_disabled = False
+    visited_g: set[str] = set()
+    queue_g: List[str] = [residential_group] if residential_group in groups_by_name else []
+    while queue_g:
+        gname = queue_g.pop(0)
+        if gname in visited_g:
+            continue
+        visited_g.add(gname)
+        gobj = groups_by_name.get(gname) or {}
+        for mem in gobj.get("proxies") or []:
+            mname = str(mem)
+            if mname in groups_by_name and mname not in visited_g:
+                queue_g.append(mname)
+            elif mname in proxies_by_name:
+                pobj = proxies_by_name[mname]
+                if pobj.get("udp") is False:
+                    res_udp_disabled = True
+                dp = str(pobj.get("dialer-proxy") or "").strip()
+                if dp in groups_by_name and dp not in visited_g:
+                    queue_g.append(dp)
+                elif dp in proxies_by_name and proxies_by_name[dp].get("udp") is False:
+                    res_udp_disabled = True
 
     # Audit STUN UDP anti-leak precedence vs broad website/geo DIRECT rules
     # (prevents domestic STUN servers like stun.qq.com:3478 / stun.miwifi.com:3478 from hitting DIRECT!)
@@ -833,6 +872,7 @@ def inspect_clash_runtime_state(
     broad_direct_indices: List[int] = []
     first_global_stun_guard_idx: Optional[int] = None
     first_any_stun_idx: Optional[int] = None
+    first_stun_reject_backstop_idx: Optional[int] = None
     for idx, r in enumerate(rt_rules):
         parts = [p.strip() for p in r.split(",")]
         if len(parts) < 2:
@@ -854,16 +894,27 @@ def inspect_clash_runtime_state(
         if is_broad_direct:
             broad_direct_indices.append(idx)
 
+        is_reject = action in ("REJECT", "REJECT-DROP")
         is_non_direct = action not in ("", "DIRECT", "COMPATIBLE")
         is_global_stun_guard = is_non_direct and (
             (kind == "DOMAIN-KEYWORD" and payload == "STUN")
             or ("UDP" in r and "3478" in r)
             or (kind == "DST-PORT" and payload == "3478")
-            or (kind == "NETWORK" and payload == "UDP" and action == "REJECT")
+            or (kind == "NETWORK" and payload == "UDP" and is_reject)
+            or ("UDP" in r and "STUN" in r and is_reject)
+        )
+        is_stun_reject_backstop = is_reject and (
+            (kind == "NETWORK" and payload == "UDP")
+            or ("UDP" in r and "3478" in r)
+            or (kind == "DST-PORT" and payload == "3478")
+            or (kind == "DOMAIN-KEYWORD" and payload == "STUN")
+            or ("UDP" in r and "STUN" in r)
         )
         is_any_stun = is_global_stun_guard or (is_non_direct and "STUN." in r)
         if is_global_stun_guard and first_global_stun_guard_idx is None:
             first_global_stun_guard_idx = idx
+        if is_stun_reject_backstop and first_stun_reject_backstop_idx is None:
+            first_stun_reject_backstop_idx = idx
         if is_any_stun and first_any_stun_idx is None:
             first_any_stun_idx = idx
 
@@ -898,6 +949,8 @@ def inspect_clash_runtime_state(
         "sniffer_enable": bool(rt_sniffer.get("enable", False)),
         "has_quic_udp443_reject": has_quic_reject,
         "has_global_stun_guard": first_global_stun_guard_idx is not None,
+        "has_stun_reject_backstop": first_stun_reject_backstop_idx is not None,
+        "residential_has_udp_disabled": res_udp_disabled,
         "direct_rules_before_stun_guard": direct_before_stun,
         "listeners_ports": listener_ports,
     }
@@ -923,6 +976,10 @@ def inspect_clash_runtime_state(
                 result["drift_findings"].append("stun_preceded_by_direct_rules")
             else:
                 result["drift_findings"].append("stun_udp_guard_missing_with_direct_rules")
+        elif res_udp_disabled and (
+            first_stun_reject_backstop_idx is None or first_stun_reject_backstop_idx > first_broad_direct_idx
+        ):
+            result["drift_findings"].append("stun_udp_fallthrough_leak_risk")
     if not result["runtime_file"]["tun_enable"]:
         result["drift_findings"].append("runtime_tun_disabled")
     elif not result["runtime_file"]["tun_auto_route"]:

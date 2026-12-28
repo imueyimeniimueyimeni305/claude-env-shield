@@ -13,6 +13,8 @@ Design principles:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import email.utils
 import errno
 import http.client
 import ipaddress
@@ -22,6 +24,7 @@ import re
 import socket
 import ssl
 import struct
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
@@ -742,6 +745,177 @@ def probe_direct_ipv4_bypass(
     }
 
 
+DEFAULT_CLOCK_HTTPS_URLS: Sequence[str] = (
+    "https://www.cloudflare.com",
+    "https://api.anthropic.com",
+)
+DEFAULT_CLOCK_DIRECT_HTTP_URLS: Sequence[str] = (
+    "http://www.cloudflare.com",
+    "http://www.baidu.com",
+)
+
+
+def probe_clock_skew(
+    proxy_url: Optional[str] = "direct",
+    *,
+    urls: Optional[Sequence[str]] = None,
+    direct_fallback_urls: Sequence[str] = DEFAULT_CLOCK_DIRECT_HTTP_URLS,
+    timeout: float = 4.0,
+) -> Dict[str, Any]:
+    """Measure local UTC system clock skew via HTTP/HTTPS Date headers (zero UDP/123 NTP required).
+
+    Works cleanly over TCP-only proxies or when NTP UDP/123 is blocked. Automatically falls back
+    to plain HTTP direct HEAD requests if the configured proxy itself fails (e.g. when VLESS/Reality
+    rejects connections because the local clock drifted by minutes or hours).
+    """
+    target_urls = list(urls) if urls is not None else list(DEFAULT_CLOCK_HTTPS_URLS)
+    samples: List[Tuple[float, float, str]] = []  # (skew_s, server_utc_ts, host)
+    fallback_used = False
+
+    def _collect(p_url: Optional[str], cand_urls: Sequence[str]) -> None:
+        for u in cand_urls:
+            try:
+                t0 = time.time()
+                status, hdrs, _ = _http_request_via_proxy(p_url, u, method="HEAD", timeout=timeout, max_bytes=1024)
+                t1 = time.time()
+                if status <= 0:
+                    continue
+                date_hdr = hdrs.get("date")
+                if not date_hdr:
+                    continue
+                dt = email.utils.parsedate_to_datetime(date_hdr)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                if not (2024 <= dt.year <= 2040):
+                    continue
+                server_ts = dt.timestamp()
+                local_mid = (t0 + t1) / 2.0
+                skew = local_mid - server_ts
+                host = (urllib.parse.urlparse(u).hostname or u).lower()
+                samples.append((skew, server_ts, host))
+            except Exception:
+                continue
+
+    _collect(proxy_url, target_urls)
+    if not samples and proxy_url and str(proxy_url).strip().lower() != "direct":
+        fallback_used = True
+        _collect("direct", direct_fallback_urls)
+    elif not samples and (not proxy_url or str(proxy_url).strip().lower() == "direct"):
+        fallback_used = True
+        _collect("direct", direct_fallback_urls)
+
+    if not samples:
+        return {
+            "ok": False,
+            "samples_collected": 0,
+            "sources": [],
+            "skew_seconds": None,
+            "abs_skew_seconds": None,
+            "server_utc_iso": None,
+            "consensus_spread_seconds": None,
+            "fallback_direct_http": fallback_used,
+            "status": "unavailable",
+        }
+
+    skews = sorted(s[0] for s in samples)
+    mid_idx = len(skews) // 2
+    med_skew = round(skews[mid_idx], 2)
+    abs_skew = round(abs(med_skew), 2)
+    spread = round(skews[-1] - skews[0], 2) if len(skews) >= 2 else 0.0
+    now_corrected = datetime.fromtimestamp(time.time() - med_skew, tz=timezone.utc)
+    if abs_skew > 5.0:
+        status_str = "severe"
+    elif abs_skew > 2.0:
+        status_str = "warn"
+    else:
+        status_str = "ok"
+    return {
+        "ok": True,
+        "samples_collected": len(samples),
+        "sources": [s[2] for s in samples],
+        "skew_seconds": med_skew,
+        "abs_skew_seconds": abs_skew,
+        "server_utc_iso": now_corrected.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "consensus_spread_seconds": spread,
+        "fallback_direct_http": fallback_used,
+        "status": status_str,
+    }
+
+
+def probe_ip_reputation_signals(
+    proxy_url: Optional[str],
+    *,
+    url: str = "https://api.ipapi.is/",
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Check exit IP for shared-pool abuse & proxy/abuser flags via api.ipapi.is (zero raw IP output).
+
+    Detects two critical dirty-residential signals missed by basic ASN lookups:
+      1. HTTP 429 on first request -> daily free quota already burned by other users sharing the same exit IP.
+      2. Explicit is_abuser / is_proxy / is_vpn / is_tor flags from ipapi.is intelligence feeds.
+    """
+    try:
+        status, _, body = _http_request_via_proxy(proxy_url, url, timeout=timeout, max_bytes=65536)
+        if status == 429:
+            return {
+                "checked": True,
+                "ok": False,
+                "http_status": 429,
+                "shared_pool_quota_exhausted": True,
+                "flagged_risky": False,
+                "status": "shared_pool_rate_limited_429",
+            }
+        if not (200 <= status < 300):
+            return {
+                "checked": False,
+                "ok": False,
+                "http_status": status,
+                "shared_pool_quota_exhausted": False,
+                "flagged_risky": False,
+                "status": f"http_{status}",
+            }
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            return {"checked": False, "ok": False, "status": "invalid_json"}
+        is_abuser = bool(data.get("is_abuser"))
+        is_proxy = bool(data.get("is_proxy"))
+        is_vpn = bool(data.get("is_vpn"))
+        is_tor = bool(data.get("is_tor"))
+        is_datacenter = bool(data.get("is_datacenter"))
+        is_bogon = bool(data.get("is_bogon"))
+        comp = data.get("company") if isinstance(data.get("company"), dict) else {}
+        asn = data.get("asn") if isinstance(data.get("asn"), dict) else {}
+        flagged_risky = bool(is_abuser or is_proxy or is_vpn or is_tor)
+        return {
+            "checked": True,
+            "ok": True,
+            "http_status": status,
+            "shared_pool_quota_exhausted": False,
+            "is_abuser": is_abuser,
+            "is_proxy": is_proxy,
+            "is_vpn": is_vpn,
+            "is_tor": is_tor,
+            "is_datacenter": is_datacenter,
+            "is_bogon": is_bogon,
+            "company_type": str(comp.get("type") or "").strip().lower() or None,
+            "asn_type": str(asn.get("type") or "").strip().lower() or None,
+            "abuser_score": str(comp.get("abuser_score") or asn.get("abuser_score") or "").strip() or None,
+            "flagged_risky": flagged_risky,
+            "status": "flagged_risky" if flagged_risky else "clean",
+        }
+    except Exception as exc:
+        return {
+            "checked": False,
+            "ok": False,
+            "shared_pool_quota_exhausted": False,
+            "flagged_risky": False,
+            "error_type": type(exc).__name__,
+            "status": "unavailable",
+        }
+
+
 def run_network_probes(
     *,
     proxy_url: str = "http://127.0.0.1:7898",
@@ -753,6 +927,8 @@ def run_network_probes(
     include_anthropic: bool = True,
     check_dns_and_quic: bool = True,
     check_direct_ipv4: bool = False,
+    check_clock_skew: bool = True,
+    include_ip_reputation: bool = True,
 ) -> Dict[str, Any]:
     """Run privacy-safe HTTP/SOCKS5 proxy, STUN UDP, DNS leak, QUIC, ASN/geo, Anthropic & IPv6 probes."""
     raw_proxy_ip, http_res = probe_http_proxy_egress(proxy_url)
@@ -790,6 +966,10 @@ def run_network_probes(
     }
     if include_metadata:
         out["egress_metadata"] = probe_egress_metadata(proxy_url)
+    if include_ip_reputation and raw_proxy_ip:
+        out["ip_reputation"] = probe_ip_reputation_signals(proxy_url)
+    if check_clock_skew:
+        out["clock_skew"] = probe_clock_skew(proxy_url)
     if include_anthropic:
         out["anthropic_endpoints"] = probe_anthropic_endpoints(proxy_url)
     if check_direct_ipv6:

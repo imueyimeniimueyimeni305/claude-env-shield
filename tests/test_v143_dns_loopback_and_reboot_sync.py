@@ -31,9 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_v143_version_consistency():
-    assert __version__ == "1.4.3"
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (1, 4, 3)
     plugin_json = json.loads((REPO_ROOT / "cage-plugin" / "claude-env-shield" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.4.3"
+    assert plugin_json["version"] == __version__
 
 
 def test_v143_dns_listen_tightened_to_loopback_when_allow_lan_false_in_python_and_js():

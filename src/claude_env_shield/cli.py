@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.4.3."""
+"""Command-line interface for claude-env-shield v1.5.0."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import List, Optional
 import yaml
 
 from . import __version__
-from .align import align_os_locale, align_os_timezone, inspect_claude_cli
+from .align import align_os_locale, align_os_timezone, inspect_claude_cli, sync_os_clock_via_http
 from .app_direct import (
     AppDirectPolicy,
     recompute_block_prefixes_for_policy,
@@ -227,9 +227,9 @@ def build_parser() -> argparse.ArgumentParser:
     # browser isolation & Claude site cleanup
     p_br = sub.add_parser("browser", help="Launch isolated browser profiles or clean Claude-only site storage.")
     br_sub = p_br.add_subparsers(dest="br_command", required=True)
-    p_br_launch = br_sub.add_parser("launch", help="Launch native Chrome/Edge with an isolated user-data-dir.")
+    p_br_launch = br_sub.add_parser("launch", help="Launch native Chrome, Edge, or Firefox with an isolated profile directory.")
     p_br_launch.add_argument("--slot", required=True, help="Isolated browser profile slot name.")
-    p_br_launch.add_argument("--browser", default="chrome", choices=["chrome", "edge"], help="Browser to launch.")
+    p_br_launch.add_argument("--browser", default="chrome", choices=["chrome", "edge", "firefox"], help="Browser engine to launch (use firefox if Chromium hits Sift/hCaptcha 403s).")
     p_br_launch.add_argument("--proxy-url", default=None, help="Proxy URL to pin (default: auto; pass '' for direct/VPN).")
     p_br_launch.add_argument("--lang", default=None, help="Language tag (e.g. en-US, en-GB; default: config or en-US).")
     p_br_launch.add_argument("--tz", default=None, help="Optional IANA timezone injected via TZ env on Linux/Unix.")
@@ -437,13 +437,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_priv_loc = priv_sub.add_parser("disable-location", help="Check or disable OS physical Location Services (prevents Wi-Fi BSSID coordinate leaks).")
     p_priv_loc.add_argument("--apply", action="store_true", help="Apply OS Location Services disable (Administrator PowerShell on Windows).")
 
-    # OS timezone & safe Plan-A regional locale align
-    p_align = sub.add_parser("align", help="Preview or apply OS timezone and safe Plan-A locale alignment (preserves Windows SystemLocale).")
+    # OS timezone, safe Plan-A regional locale & zero-NTP HTTP clock align
+    p_align = sub.add_parser("align", help="Preview or apply OS timezone, safe Plan-A locale, and zero-NTP HTTP clock alignment.")
     p_align.add_argument("--tz", default=None, help="Target timezone (IANA name like Europe/London, Asia/Tokyo, or Windows tzutil ID).")
     p_align.add_argument("--from-proxy", action="store_true", help="Auto-detect target IANA timezone (and optional locale) from your current exit IP.")
     p_align.add_argument("--locale", default=None, help="Safe Plan-A OS regional format & home location target (e.g. en-US; never mutates Windows SystemLocale).")
-    p_align.add_argument("--proxy-url", default=None, help="Proxy URL used with --from-proxy (default: auto).")
-    p_align.add_argument("--apply", action="store_true", help="Apply timezone/locale changes.")
+    p_align.add_argument("--sync-clock", action="store_true", help="Calibrate OS UTC system clock via HTTP/HTTPS Date headers (zero UDP/123 NTP required).")
+    p_align.add_argument("--proxy-url", default=None, help="Proxy URL used with --from-proxy / --sync-clock (default: auto).")
+    p_align.add_argument("--apply", action="store_true", help="Apply timezone/locale/clock changes.")
 
     sub.add_parser("cli-check", help="Inspect Claude Code CLI binary, install method, version, and active proxy env.")
 
@@ -1047,21 +1048,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "align":
         target_tz = args.tz
         target_locale = args.locale
+        sync_clock = bool(getattr(args, "sync_clock", False))
         detected_cc: Optional[str] = None
-        if args.from_proxy and (not target_tz):
+        ctx_proxy: Optional[str] = None
+        if args.from_proxy or sync_clock:
             ctx = resolve_runtime_context(cli_proxy_url=args.proxy_url)
-            meta = probe_egress_metadata(ctx["proxy_url"])
+            ctx_proxy = ctx.get("proxy_url") or "direct"
+        if args.from_proxy and (not target_tz):
+            meta = probe_egress_metadata(ctx_proxy)
             if not meta.get("ok") or not meta.get("iana_timezone"):
                 raise RuntimeError("Failed to detect exit IP timezone via --from-proxy; pass --tz explicitly.")
             target_tz = str(meta["iana_timezone"])
             detected_cc = str(meta.get("country_code") or "").strip().upper() or None
-        if not target_tz and not target_locale:
-            raise ValueError("Provide --tz <IANA_or_Windows_TZ>, --from-proxy, or --locale <BCP47_tag> (e.g. en-US).")
+        if not target_tz and not target_locale and not sync_clock:
+            raise ValueError("Provide --tz <IANA_or_Windows_TZ>, --from-proxy, --locale <BCP47_tag>, or --sync-clock.")
         out_align: dict = {}
         if target_tz:
             out_align["timezone"] = align_os_timezone(target_tz, apply=args.apply)
         if target_locale:
             out_align["locale"] = align_os_locale(target_locale, country_code=detected_cc, apply=args.apply)
+        if sync_clock:
+            out_align["clock_sync"] = sync_os_clock_via_http(proxy_url=ctx_proxy or "direct", apply=args.apply)
         _print_json(out_align if len(out_align) > 1 else next(iter(out_align.values())))
         return 0
 

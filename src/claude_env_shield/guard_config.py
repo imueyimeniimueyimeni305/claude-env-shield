@@ -99,21 +99,29 @@ STUN_UDP_PORTS: Sequence[int] = (3478, 3479, 5349, 19302, 19305)
 
 
 def build_stun_egress_rules(residential_group: str) -> List[str]:
-    """Route ALL STUN/TURN UDP ports & stun-keyword domains to residential_group.
+    """Dual-layer fail-closed STUN/TURN UDP guard placed strictly BELOW Layer 3 trusted
+    domestic/remote PROCESS-PATH/PROCESS-NAME rules and strictly ABOVE Layer 5 website/geo
+    DIRECT rules (GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN / qq.com).
 
-    Placed strictly BELOW Layer 3 trusted domestic/remote PROCESS-PATH/PROCESS-NAME
-    rules (so WeChat/QQ/Feishu/DingTalk/UU Remote calls & P2P work natively) and strictly
-    ABOVE Layer 5 website/geo DIRECT rules (GEOSITE,cn / DOMAIN-SUFFIX,cn / GEOIP,CN /
-    qq.com) so domestic STUN servers (stun.qq.com, stun.miwifi.com) and raw-IP STUN probes
-    NEVER leak through DIRECT (udp:true -> clean residential IP; udp:false -> dropped).
+    CRITICAL MIHOMO ENGINE BEHAVIOR (v1.5.0 fix):
+      When a proxy node has `udp: false` (TCP-only), Mihomo does NOT drop UDP packets that
+      match a rule pointing to that proxy group — it SKIPS the rule and falls through to
+      rules below it (which would hit `DOMAIN-SUFFIX,qq.com,DIRECT` for `stun.qq.com:3478`!).
+      Pairing each `<residential_group>` STUN rule IMMEDIATELY with a `REJECT` backstop
+      guarantees:
+        - `udp: true`  node -> matches `<residential_group>` and proxies clean residential UDP;
+        - `udp: false` node -> skips `<residential_group>` and IMMEDIATELY hits `REJECT`
+          (zero fall-through to Layer 5 domestic DIRECT rules!).
     """
-    return [
+    rules: List[str] = [
         f"DOMAIN-KEYWORD,stun,{residential_group}",
-        *[
-            f"AND,((NETWORK,UDP),(DST-PORT,{port})),{residential_group}"
-            for port in STUN_UDP_PORTS
-        ],
+        "AND,((NETWORK,UDP),(DOMAIN-KEYWORD,stun)),REJECT",
+        r"AND,((NETWORK,UDP),(DOMAIN-REGEX,^(stun|turn)[0-9.-]*\.)),REJECT",
     ]
+    for port in STUN_UDP_PORTS:
+        rules.append(f"AND,((NETWORK,UDP),(DST-PORT,{port})),{residential_group}")
+        rules.append(f"AND,((NETWORK,UDP),(DST-PORT,{port})),REJECT")
+    return rules
 
 
 # Known trusted domestic & remote-control process basenames (Windows .exe + macOS/Linux names)

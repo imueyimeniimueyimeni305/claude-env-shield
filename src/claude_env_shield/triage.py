@@ -60,6 +60,24 @@ def triage_error(
 
     elif status_code == 403:
         if probes:
+            clk = probes.get("clock_skew") or {}
+            if clk.get("ok") and float(clk.get("abs_skew_seconds") or 0.0) > 2.0:
+                hypotheses.append(
+                    {
+                        "priority": "high",
+                        "cause": f"OS UTC clock is skewed by {clk.get('skew_seconds')}s (breaks hCaptcha/Turnstile/magic-link & VLESS when UDP/123 NTP is blocked).",
+                        "action": "Run `ces align --sync-clock --apply` (zero-NTP HTTP/HTTPS calibration) and retry cleanly.",
+                    }
+                )
+            ip_rep = probes.get("ip_reputation") or {}
+            if ip_rep.get("flagged_risky") or ip_rep.get("shared_pool_quota_exhausted"):
+                hypotheses.append(
+                    {
+                        "priority": "high",
+                        "cause": "Exit IP triggered reputation/shared-pool abuse flags (ipapi.is abuser/proxy flag or HTTP 429 shared quota exhaustion).",
+                        "action": "Rotate to a genuinely dedicated, unshared static residential ISP IP (verify zero Google `/sorry` CAPTCHA).",
+                    }
+                )
             meta = probes.get("egress_metadata") or {}
             if meta.get("network_type") == "datacenter_suspected":
                 hypotheses.append(
@@ -94,6 +112,13 @@ def triage_error(
                         "action": "Check `ces doctor --run-probes` and align TUN auto-route.",
                     }
                 )
+        hypotheses.append(
+            {
+                "priority": "high",
+                "cause": "Chromium stateless fingerprint cache (Sift/hCaptcha after repeated 403s) or DevTools (F12) left open during login.",
+                "action": "Close DevTools (F12), pause 15-30 min if rate-limited, and launch a clean isolated Gecko/NSS engine via `ces browser launch --slot <new> --browser firefox` (keep any built-in browser VPN OFF).",
+            }
+        )
         hypotheses.append(
             {
                 "priority": "high",

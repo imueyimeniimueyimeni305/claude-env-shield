@@ -285,6 +285,7 @@ def _inspect_windows_firewall_registry_non_admin(
     ipv6_block_active = False
     claude_guard_block_count = 0
     legacy_no_bypass = False
+    custom_phys_ipv4_block_count = 0
     guarded_programs_set: set[str] = set()
     tun_mixed_inbound_allowed = False
     broad_core_inbound_rules: List[str] = []
@@ -328,8 +329,17 @@ def _inspect_windows_firewall_registry_non_admin(
                         expanded = os.path.expandvars(app_val).strip()
                         if expanded and expanded.lower() != "any":
                             guarded_programs_set.add(expanded)
-                if rname == "CES-IPv4-Physical-NoBypass":
+                elif rname == "CES-IPv4-Physical-NoBypass":
                     legacy_no_bypass = True
+                elif not rname.startswith("CES-"):
+                    # Semantic recognition of equivalent third-party/custom physical-NIC IPv4 outbound block rules
+                    has_ra4 = bool(fields.get("ra4"))
+                    has_dns_or_udp = any(p in ("53", "853") for p in fields.get("rport", ())) or any(
+                        p.upper() in ("17", "UDP") for p in fields.get("protocol", ())
+                    )
+                    has_non_tun_if = bool(fields.get("if")) or bool(fields.get("iftype"))
+                    if has_non_tun_if and (has_ra4 or has_dns_or_udp):
+                        custom_phys_ipv4_block_count += 1
     except OSError:
         return {
             "available": False,
@@ -340,7 +350,12 @@ def _inspect_windows_firewall_registry_non_admin(
 
     claude_guard_active = all_profs_enabled and claude_guard_block_count > 0
     legacy_active = legacy_def_block and legacy_no_bypass
-    guard_mode = "claude-scoped" if claude_guard_active else ("legacy-host-block" if legacy_active else "none")
+    custom_phys_active = (not claude_guard_active and not legacy_active) and all_profs_enabled and custom_phys_ipv4_block_count >= 3
+    guard_mode = (
+        "claude-scoped"
+        if claude_guard_active
+        else ("legacy-host-block" if legacy_active else ("custom-physical-block" if custom_phys_active else "none"))
+    )
     return {
         "available": True,
         "requires_admin": True,
@@ -351,12 +366,14 @@ def _inspect_windows_firewall_registry_non_admin(
         "ipv6_block_active": ipv6_block_active,
         "claude_guard_block_count": claude_guard_block_count,
         "claude_guard_active": claude_guard_active,
+        "custom_physical_guard_active": custom_phys_active,
+        "custom_physical_block_count": custom_phys_ipv4_block_count,
         "guarded_programs": sorted(guarded_programs_set),
         "tun_mixed_inbound_allowed": tun_mixed_inbound_allowed,
         "broad_core_inbound_rules": sorted(set(broad_core_inbound_rules)),
         "ipv4_default_outbound_block": legacy_def_block,
         "ces_ipv4_physical_nobypass_active": legacy_no_bypass,
-        "ipv4_claude_isolation_active": claude_guard_active or legacy_active,
+        "ipv4_claude_isolation_active": claude_guard_active or legacy_active or custom_phys_active,
     }
 
 
@@ -413,18 +430,30 @@ def inspect_windows_firewall_guard(
                 "$legacyDefBlock = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.DefaultOutboundAction -ne 'Block' }).Count -eq 0); "
                 "$legacyNoBypass = [bool]($v4blk -and $v4blk.Enabled -eq 'True' -and $v4blk.Action -eq 'Block'); "
                 "$claudeGuardActive = ($allProfsEnabled -and $cgBlocks.Count -gt 0); "
+                "$customPhysCount = 0; "
+                "if (-not $claudeGuardActive -and -not ($legacyDefBlock -and $legacyNoBypass) -and $allProfsEnabled) { "
+                "  $otherOut = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'CES-*' }); "
+                "  foreach ($orule in $otherOut) { "
+                "    $iff = Get-NetFirewallInterfaceFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $orule -ErrorAction SilentlyContinue; "
+                "    $ifAliases = @($iff.InterfaceAlias | Where-Object { $_ -and $_ -ne 'Any' -and $_ -notmatch '^(Meta|Mihomo|FlClash|Clash)' }); "
+                "    if ($ifAliases.Count -gt 0) { $customPhysCount++ } "
+                "  } "
+                "}; "
+                "$customPhysActive = (-not $claudeGuardActive -and -not ($legacyDefBlock -and $legacyNoBypass) -and $allProfsEnabled -and $customPhysCount -ge 3); "
                 "$res = [ordered]@{"
-                "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } else { 'none' });"
+                "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } elseif ($customPhysActive) { 'custom-physical-block' } else { 'none' });"
                 "  all_profiles_enabled = $allProfsEnabled;"
                 "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
                 "  claude_guard_block_count = $cgBlocks.Count;"
                 "  claude_guard_active = $claudeGuardActive;"
+                "  custom_physical_guard_active = $customPhysActive;"
+                "  custom_physical_block_count = $customPhysCount;"
                 "  guarded_programs = @($guardedProgs | Sort-Object -Unique);"
                 "  tun_mixed_inbound_allowed = $tunInOk;"
                 "  broad_core_inbound_rules = @($broadCoreIn | Sort-Object -Unique);"
                 "  ipv4_default_outbound_block = $legacyDefBlock;"
                 "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
-                "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass));"
+                "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass) -or $customPhysActive);"
                 "}; $res | ConvertTo-Json -Compress"
             )
             if raw:
@@ -1516,7 +1545,14 @@ def run_doctor(
             drift_summary = (
                 f"Clash WebRTC STUN leak risk ({drift}): broad domestic/domain DIRECT rules can capture domestic STUN UDP before STUN guard rules."
             )
-            drift_fix = "Run `ces clash-harden --apply` (v1.3.5+ pins DOMAIN-KEYWORD,stun & UDP 3478/19302 ABOVE website DIRECT rules while preserving WeChat/QQ/Feishu/DingTalk)."
+            drift_fix = "Run `ces clash-harden --apply` (v1.5.0+ pins dual-layer STUN <group>+REJECT backstop ABOVE website DIRECT rules while preserving WeChat/QQ/Feishu/DingTalk)."
+        elif drift == "stun_udp_fallthrough_leak_risk":
+            pts = 15
+            drift_summary = (
+                "Residential proxy has `udp: false` (TCP-only), but Layer 4 STUN rules lack an immediate `REJECT` backstop above domestic DIRECT rules: "
+                "Mihomo skips UDP rules pointing to a `udp: false` node, letting `stun.qq.com:3478` fall through to `DOMAIN-SUFFIX,qq.com,DIRECT`!"
+            )
+            drift_fix = "Run `ces clash-harden --apply` (v1.5.0+ places fail-closed STUN/TURN REJECT backstops strictly above Layer 5 DIRECT rules)."
         elif drift == "live_core_unreachable" and (clash_info.get("live_core") or {}).get("socket_requires_root"):
             drift_summary = "Clash Unix controller socket exists but denied non-root access (Service Mode socket permissions)."
             drift_fix = "Enable localhost `external-controller: 127.0.0.1:9097` in Clash config.yaml or re-run `ces doctor` with sudo."
@@ -1568,6 +1604,11 @@ def run_doctor(
                 if fw_guard.get("detected_via") == "persistent_registry_non_admin":
                     extra_notes.append(
                         "Windows Firewall rules verified via non-admin PersistentStore registry; run in Administrator PowerShell for live ActiveStore kernel verification."
+                    )
+                if fw_guard.get("guard_mode") == "custom-physical-block":
+                    extra_notes.append(
+                        f"Custom/third-party physical-NIC IPv4 outbound block rules detected ({fw_guard.get('custom_physical_block_count', 0)} rule(s)); "
+                        "recognized semantically without requiring CES-ClaudeGuard-* names. Do NOT stack competing Clash/firewall managers blindly."
                     )
                 if expected_claude_exes is not None or expected_browser_exes is not None:
                     exp_c = list(expected_claude_exes or ())
@@ -1926,6 +1967,49 @@ def run_doctor(
                 25,
                 "Non-proxied direct IPv4 HTTP request succeeded with a DIFFERENT IP than your configured proxy.",
                 "Apply fail-closed OS firewall kill-switch (ipv4-guard.ps1 / pf-guard.sh / nft-guard.sh).",
+            )
+
+        clock_p = probe_res.get("clock_skew") or {}
+        if clock_p.get("ok") and clock_p.get("abs_skew_seconds") is not None:
+            abs_sk = float(clock_p["abs_skew_seconds"])
+            signed_sk = float(clock_p.get("skew_seconds") or 0.0)
+            direction = "fast" if signed_sk >= 0 else "slow"
+            if abs_sk > 5.0:
+                penalize(
+                    "os_clock_skew_detected",
+                    15,
+                    f"OS UTC clock is {abs_sk:.1f}s {direction} (skew > 5s breaks VLESS/Reality handshakes and causes hCaptcha/Cloudflare/magic-link HTTP 403 when UDP/123 NTP is blocked).",
+                    "Run `ces align --sync-clock --apply` (zero-NTP HTTP/HTTPS calibration; works even when UDP/123 is blocked).",
+                )
+            elif abs_sk > 2.0:
+                report["notes"].append(
+                    f"OS UTC clock is {abs_sk:.1f}s {direction} (approaching anti-bot/VLESS drift threshold). Run `ces align --sync-clock --apply` to calibrate below 1s."
+                )
+
+        ip_rep = probe_res.get("ip_reputation") or {}
+        if ip_rep.get("flagged_risky"):
+            flags_hit = [
+                lbl
+                for key, lbl in (
+                    ("is_abuser", "abuser"),
+                    ("is_proxy", "proxy"),
+                    ("is_vpn", "vpn"),
+                    ("is_tor", "tor"),
+                )
+                if ip_rep.get(key)
+            ]
+            penalize(
+                "egress_ip_abused_or_proxy_flagged",
+                15,
+                f"Exit IP reputation intelligence (ipapi.is) flagged current exit as {', '.join(flags_hit) or 'risky'} (score: {ip_rep.get('abuser_score') or 'flagged'}).",
+                "Rotate to a clean, dedicated static residential ISP IP before logging in or registering a new account.",
+            )
+        elif ip_rep.get("shared_pool_quota_exhausted"):
+            penalize(
+                "egress_ip_shared_pool_abused",
+                12,
+                "Exit IP immediately returned HTTP 429 on api.ipapi.is (1,000/day free quota already exhausted by other users sharing the same resold/shared residential IP!).",
+                "Test Google search for `/sorry/index` CAPTCHA walls; prefer a truly dedicated unshared static residential IP.",
             )
 
     report["health"] = compute_health_score(deductions)

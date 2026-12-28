@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.4.3).
+  Unified Windows Claude-Scoped Fail-Closed IPv4 Kill-Switch (v1.5.0).
 
 .DESCRIPTION
   Protects Claude, browsers, Node/Bun runtimes, and AI IDEs from direct public IPv4
@@ -64,6 +64,8 @@ param(
     [int]$WatchdogSeconds = 240,
 
     [int]$WaitForTunSeconds = 0,
+
+    [switch]$SkipClockSync,
 
     [switch]$IncludeRdpManagement,
 
@@ -428,6 +430,76 @@ function Ensure-MihomoTunMixedInboundRule([string]$CoreExePath) {
     return $true
 }
 
+function Sync-SystemClockViaHttp {
+    # Zero-NTP HTTP clock calibration (immune to UDP/123 block, TCP-only VLESS deadlock, and
+    # PowerShell 5.1 TLS 1.0 issues). Uses curl.exe --noproxy "*" against multiple plain HTTP
+    # endpoints, checks plausible year & multi-source consensus (<= 5s spread), clears .NET
+    # TimeZoneInfo cache before Set-Date, and only adjusts when |skew| > 2 seconds.
+    $res = @{
+        checked               = $false
+        synced                = $false
+        skew_before_seconds   = $null
+        sources               = @()
+        warnings              = @()
+    }
+    if ($SkipClockSync) { return $res }
+    $curlCmd = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
+    if (-not $curlCmd) {
+        $res.warnings = @('curl.exe not found; skipped zero-NTP HTTP clock check.')
+        return $res
+    }
+    $urls = @(
+        'http://www.cloudflare.com',
+        'http://www.baidu.com',
+        'http://connectivitycheck.gstatic.com/generate_204'
+    )
+    $skews = @()
+    $sources = @()
+    foreach ($u in $urls) {
+        try {
+            $t0 = [DateTime]::UtcNow
+            $hdrLines = & $curlCmd.Source -sI --max-time 4 --noproxy '*' $u 2>$null
+            $t1 = [DateTime]::UtcNow
+            $dateLine = $hdrLines | Select-String -Pattern '^Date:' | Select-Object -First 1
+            if (-not $dateLine) { continue }
+            $rawDate = $dateLine.ToString().Substring(5).Trim()
+            $serverUtc = [DateTimeOffset]::Parse($rawDate).UtcDateTime
+            if ($serverUtc.Year -lt 2024 -or $serverUtc.Year -gt 2040) { continue }
+            $midLocalUtc = $t0.AddMilliseconds(($t1 - $t0).TotalMilliseconds / 2.0)
+            $skewSec = ($midLocalUtc - $serverUtc).TotalSeconds
+            $skews += $skewSec
+            $sources += ([Uri]$u).Host
+        } catch { }
+    }
+    if ($skews.Count -eq 0) {
+        $res.warnings = @('Zero-NTP HTTP clock check could not reach any HTTP Date endpoint.')
+        return $res
+    }
+    $res.checked = $true
+    $res.sources = @($sources)
+    $sorted = @($skews | Sort-Object)
+    $medSkew = [double]$sorted[[int][Math]::Floor($sorted.Count / 2)]
+    $res.skew_before_seconds = [Math]::Round($medSkew, 2)
+    if ($sorted.Count -ge 2) {
+        $spread = [double]($sorted[$sorted.Count - 1] - $sorted[0])
+        if ($spread -gt 5.0) {
+            $res.warnings = @('HTTP Date sources disagreed by ' + [Math]::Round($spread, 1) + 's; refusing to adjust OS clock.')
+            return $res
+        }
+    }
+    if ([Math]::Abs($medSkew) -gt 2.0) {
+        try {
+            [TimeZoneInfo]::ClearCachedData()
+            $correctedUtc = [DateTime]::UtcNow.AddSeconds(-$medSkew)
+            Set-Date -Date $correctedUtc.ToLocalTime() | Out-Null
+            $res.synced = $true
+        } catch {
+            $res.warnings = @('Set-Date clock sync failed: ' + (Redact-Message $_.Exception.Message))
+        }
+    }
+    return $res
+}
+
 function Find-BroadProxyCoreInboundRules {
     $broad = @()
     try {
@@ -600,6 +672,8 @@ Assert-Administrator
 if ($Mode -eq 'sync-interfaces') {
     $globalStateDir = Join-Path $env:ProgramData 'ClaudeEnvShield'
     $syncWarnings = @()
+    $clockRes = Sync-SystemClockViaHttp
+    $syncWarnings += @($clockRes.warnings)
     $waitElapsed = 0
     $nicInfo = Get-LiveTunAndPhysicalAdapters $TunInterfaceAlias
     if ($WaitForTunSeconds -gt 0) {
@@ -678,6 +752,10 @@ if ($Mode -eq 'sync-interfaces') {
         tun_fake_ip_route_ok         = [bool]$tunSyncRes.fake_ip_route_ok
         tun_fake_ip_probe_iface      = [string]$tunSyncRes.fake_ip_probe_iface
         tun_fake_ip_routed_to_tun    = [bool]$tunSyncRes.fake_ip_probe_routed_to_tun
+        clock_checked                = [bool]$clockRes.checked
+        clock_synced                 = [bool]$clockRes.synced
+        clock_skew_before_seconds    = $clockRes.skew_before_seconds
+        clock_sync_sources           = @($clockRes.sources)
         broad_core_inbound_rules     = @($broadInbound)
         warnings                     = @($syncWarnings)
         utc                          = [DateTime]::UtcNow.ToString('o')
@@ -826,6 +904,7 @@ if ($Mode -eq 'apply') {
             Set-Content -LiteralPath (Join-Path $globalStateDir 'core-exe.txt') -Value $coreExePath -Encoding UTF8
         }
         $tunMixedInboundOk = Ensure-MihomoTunMixedInboundRule $coreExePath
+        $clockRes = Sync-SystemClockViaHttp
         $tunSyncRes = Sync-TunInterfaceRouting $nicInfo.tun_adapter
         $broadInbound = Find-BroadProxyCoreInboundRules
 
@@ -896,8 +975,11 @@ if ($Mode -eq 'apply') {
             tun_fake_ip_route_ok      = [bool]$tunSyncRes.fake_ip_route_ok
             tun_fake_ip_probe_iface   = [string]$tunSyncRes.fake_ip_probe_iface
             tun_fake_ip_routed_to_tun = [bool]$tunSyncRes.fake_ip_probe_routed_to_tun
+            clock_checked             = [bool]$clockRes.checked
+            clock_synced              = [bool]$clockRes.synced
+            clock_skew_before_seconds = $clockRes.skew_before_seconds
             broad_core_inbound_rules  = @($broadInbound)
-            tun_warnings              = @($tunSyncRes.warnings)
+            tun_warnings              = @(@($tunSyncRes.warnings) + @($clockRes.warnings))
             watchdog_seconds          = $WatchdogSeconds
             utc                       = [DateTime]::UtcNow.ToString('o')
         } 'applied.json'
