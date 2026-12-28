@@ -164,6 +164,19 @@ ces triage --code 403 --run-probes
 
 ---
 
+## 在线免费报错速查与可选远程工程支持
+
+本仓库代码与文档保持 **100% 免费开源（MIT 协议）**。如果你在排查 Claude Code / T3 Code 报错时想快速查对命令，或希望省心完成多端隔离配置，可按需使用以下配套资源：
+
+- **免登录免费报错速查页（纯本地静态匹配，零日志上传）**：
+  [https://store.ai.kabinfo.com/tools/error-lookup?ref=gh](https://store.ai.kabinfo.com/tools/error-lookup?ref=gh)
+- **可选付费 DIY 手册与 1 对 1 远程部署（ClaudeForge 工程站）**：
+  [https://store.ai.kabinfo.com/products/claude-env-shield?ref=gh](https://store.ai.kabinfo.com/products/claude-env-shield?ref=gh)
+  - ¥38 DIY Markdown 部署手册（14 天内升级远程按原单实付全额抵扣）；¥78 单次 CLI 调试；¥178 双端隔离远程部署（保留原有 MCP / Skills，100 分只读体检验收交付，绝不索要账号密码，服务未开始前随时原路全额退款）。
+  - GitHub 社区专属立减码 **`GH15`**：满 ¥100 立减 ¥15（适用于远程工程部署及部分独享方案，不与 DIY 抵扣叠加）。
+
+---
+
 ## 能力边界与免责声明
 
 本项目是独立开源的本地环境卫生与 Fail-Closed 网络工程套件，与 Anthropic 无关。详见 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)：

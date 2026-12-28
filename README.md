@@ -206,6 +206,17 @@ ces triage --code 403 --run-probes
 - [skills/claude-env-shield/SKILL.md](skills/claude-env-shield/SKILL.md) — Drop-in AI Agent Skill
 - [templates/clash/](templates/clash/) — Sanitized Clash base YAML & single-hop / chained residential JS override
 
+## Online Error Lookup & Optional Hands-On Setup
+
+This repository is **100% free and open-source under the MIT license**. If you want a quick no-login web lookup for common Claude Code / T3 Code CLI errors or prefer optional hands-on remote setup:
+
+- **Free No-Login Error Lookup (100% local browser matching, zero log uploads)**:
+  [https://store.ai.kabinfo.com/tools/error-lookup?ref=gh](https://store.ai.kabinfo.com/tools/error-lookup?ref=gh)
+- **Optional DIY Markdown Handbook & 1-on-1 Managed Remote Deployment (ClaudeForge)**:
+  [https://store.ai.kabinfo.com/products/claude-env-shield?ref=gh](https://store.ai.kabinfo.com/products/claude-env-shield?ref=gh)
+  - Screen-visible remote setup (never asks for passwords or keys; preserves custom MCP/Skills; full original-route refund anytime before service starts).
+  - GitHub community promo code **`GH15`**: CNY 15 off eligible engineering & standalone plans over CNY 100 (does not stack with DIY credit).
+
 ## Verification & Sanitization
 
 ```bash
