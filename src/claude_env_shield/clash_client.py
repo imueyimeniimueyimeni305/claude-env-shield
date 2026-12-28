@@ -932,6 +932,20 @@ def inspect_clash_runtime_state(
                 listener_ports.append(int(item["port"]))
             except (TypeError, ValueError):
                 continue
+    configured_ports: List[int] = []
+    for pk in ("mixed-port", "port", "socks-port", "redir-port", "tproxy-port"):
+        val = rt_cfg.get(pk)
+        try:
+            ival = int(val)
+            if ival > 0 and ival not in configured_ports:
+                configured_ports.append(ival)
+        except (TypeError, ValueError):
+            pass
+    for lp in listener_ports:
+        if lp > 0 and lp not in configured_ports:
+            configured_ports.append(lp)
+    high_risk_ports = sorted(p for p in configured_ports if p in (7890, 7891, 1080, 10808, 10809))
+    adjacent_default_ports = sorted(p for p in configured_ports if p in (7892, 7893, 7897, 7898, 1081, 20170, 20171, 20172, 9090, 9097))
     raw_dns_listen = str(rt_dns.get("listen") or "").strip()
     dns_listen_wildcard = bool(re.match(r"^(?:0\.0\.0\.0|\[::\]|::|):(\d+)$", raw_dns_listen))
     result["runtime_file"] = {
@@ -953,6 +967,9 @@ def inspect_clash_runtime_state(
         "residential_has_udp_disabled": res_udp_disabled,
         "direct_rules_before_stun_guard": direct_before_stun,
         "listeners_ports": listener_ports,
+        "configured_proxy_ports": sorted(configured_ports),
+        "high_risk_default_ports": high_risk_ports,
+        "adjacent_default_ports": adjacent_default_ports,
     }
     if not rt_dns and result["runtime_file"]["tun_enable"]:
         result["drift_findings"].append("dns_section_missing_leak_risk")

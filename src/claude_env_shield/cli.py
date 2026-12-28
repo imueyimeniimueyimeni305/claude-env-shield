@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.5.0."""
+"""Command-line interface for claude-env-shield v1.5.1."""
 
 from __future__ import annotations
 
@@ -76,6 +76,7 @@ from .uninstaller import apply_uninstall, audit_uninstall
 from .user_config import (
     build_savable_init_config,
     default_user_config,
+    default_user_config_path,
     load_user_config,
     resolve_runtime_context,
     save_user_config,
@@ -486,6 +487,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rewrite custom user domestic DOMAIN-SUFFIX / PROCESS-NAME DIRECT rules to residential group (default preserves safe non-sensitive domestic DIRECT rules).",
     )
     p_ch.add_argument("--listener-port", type=int, default=None, help="Dedicated loopback residential mixed port (default: auto or 7898).")
+    p_ch.add_argument("--mixed-port", type=int, default=None, help="Override Clash main mixed-port (use a non-default high port like 18523 to avoid port-7890 scanning).")
+    p_ch.add_argument(
+        "--randomize-ports",
+        action="store_true",
+        help="Automatically assign unused non-default high ports (18000-48999) for mixed-port and residential listener, avoiding well-known proxy ports (7890/1080/10808/7897/7898) and updating Claude proxy settings.",
+    )
     p_ch.add_argument("--resolve-domain-hops", action="store_true", help="Resolve domain-based first-hop proxies into pinned hosts: mappings.")
     p_ch.add_argument("--hosts-from-plan", default=None, help="Reuse pre-resolved first-hops.private.json (or guard-plan dir) to avoid split DNS drift.")
     p_ch.add_argument("--no-reload", action="store_true", help="Skip Mihomo API hot-reload after writing.")
@@ -1154,25 +1161,51 @@ def main(argv: Optional[List[str]] = None) -> int:
             cli_upstream_group=args.upstream_group,
             cli_listener_port=args.listener_port,
         )
-        _print_json(
-            hot_harden_clash_verge(
-                clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None,
-                backup_root=Path(args.backup_dir),
-                residential_group=ctx["residential_group"],
-                upstream_group=None if args.single_hop else ctx["upstream_group"],
-                management_ips=args.management_ip,
-                app_direct_policy_path=Path(args.app_direct_policy) if args.app_direct_policy else None,
-                enable_auto_route=not args.no_auto_route,
-                listener_port=ctx["listener_port"] if ctx["listener_port"] is not None else 7898,
-                resolve_domain_hops=args.resolve_domain_hops,
-                hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
-                auto_cn_direct=not args.no_cn_direct,
-                preserve_custom_domestic_direct=not args.strict_rewrite_custom_direct,
-                skip_connectivity_check=args.skip_connectivity_check,
-                apply=args.apply,
-                hot_reload=not args.no_reload,
-            )
+        harden_res = hot_harden_clash_verge(
+            clash_dir=Path(ctx["clash_dir"]) if ctx.get("clash_dir") else None,
+            backup_root=Path(args.backup_dir),
+            residential_group=ctx["residential_group"],
+            upstream_group=None if args.single_hop else ctx["upstream_group"],
+            management_ips=args.management_ip,
+            app_direct_policy_path=Path(args.app_direct_policy) if args.app_direct_policy else None,
+            enable_auto_route=not args.no_auto_route,
+            listener_port=ctx["listener_port"] if ctx["listener_port"] is not None else 7898,
+            mixed_port=args.mixed_port,
+            randomize_ports=args.randomize_ports,
+            resolve_domain_hops=args.resolve_domain_hops,
+            hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
+            auto_cn_direct=not args.no_cn_direct,
+            preserve_custom_domestic_direct=not args.strict_rewrite_custom_direct,
+            skip_connectivity_check=args.skip_connectivity_check,
+            apply=args.apply,
+            hot_reload=not args.no_reload,
         )
+        if args.apply and (args.randomize_ports or args.mixed_port) and harden_res.get("listener_port"):
+            new_lp = int(harden_res["listener_port"])
+            new_proxy = f"http://127.0.0.1:{new_lp}"
+            try:
+                from .cleanup import resolve_claude_config_dir
+
+                sp = resolve_claude_config_dir() / "settings.json"
+                if sp.is_file():
+                    s_raw = json.loads(sp.read_text(encoding="utf-8-sig"))
+                    old_hp = str((s_raw.get("env") or {}).get("HTTPS_PROXY") or "")
+                    if "127.0.0.1:" in old_hp or "localhost:" in old_hp:
+                        apply_privacy_flags(proxy_url=new_proxy, include_deny_isolation=False)
+                        harden_res["synced_claude_settings_proxy"] = new_proxy
+            except Exception:
+                pass
+            try:
+                cfg_p = default_user_config_path()
+                if cfg_p.is_file():
+                    ucfg = load_user_config(config_path=cfg_p)
+                    ucfg["listener_port"] = new_lp
+                    ucfg["proxy_url"] = new_proxy
+                    save_user_config(ucfg, config_path=cfg_p)
+                    harden_res["synced_ces_config_proxy"] = new_proxy
+            except Exception:
+                pass
+        _print_json(harden_res)
         return 0
 
     if args.command == "app-direct":

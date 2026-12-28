@@ -311,12 +311,14 @@ def generate_manual_html(
           </table>
           <div class="callout warn"><strong>严禁直连的高危程序（自动重写防绕过）：</strong>所有浏览器（Chrome / Edge / Firefox / 微信内置 <code>WeChatAppEx</code> / 国产浏览器）、<code>claude</code>、Node/Bun/Python/Shell 及 AI IDE（VS Code / Cursor / Windsurf / Antigravity）。</div>
           {_cmd_block("无损热加固 Clash（保留自定义国内直连 + 自动防断网回滚）", "ces clash-harden --apply", copy_lbl)}
+          {_cmd_block("一键将代理端口改离默认 7890 / 1080 / 10808（随机切换至 18000–48999 高位端口并自动同步配置）", "ces clash-harden --randomize-ports --apply", copy_lbl)}
           {_cmd_block("CC Cage 双引擎模式（宿主机零干扰：检测 / 节点链无明文同步 / 装侧栏插件 / 跨界体检）", cmd_cage_bundle, copy_lbl)}
         </section>
 
         <section id="sec-reset" class="card searchable">
           <h2>4. 残留清理、注册新号 3 步硬门禁与封号 6 步重建流程</h2>
           <div class="callout warn"><strong>100 分也救不了的 4 条服务端封号红线：</strong>① 严禁把个人 Pro/Max 订阅号的 OAuth/Session 接入第三方或自建 VPS 中转/反代池；② 严禁复用被多人共享打脏的家宽 IP（注册前确认 Google 无 <code>/sorry</code> 验证码且 <code>ipapi.is</code> 未 429）；③ 务必通过上面的隔离槽位快捷方式（Chrome 或 Firefox）打开 Claude，严禁在混杂多个 Google Profile 的日常 Chrome 中混用；④ 成品号/高危虚拟卡 BIN/跨设备异地跳 IP 属于服务端硬扫雷区。</div>
+          <div class="callout warn"><strong>客户端反作弊与遥测 3 条零风险避坑（<code>v1.5.1</code>）：</strong>① 避免本地代理监听默认高危端口 <code>7890 / 7891 / 1080 / 10808 / 10809</code>（会被客户端本地端口扫描直接打标 <code>clash</code>/代理），推荐 <code>ces clash-harden --randomize-ports --apply</code>；② <strong>严禁安装无签名伪造/注入插件</strong>（如 <code>LiteLoaderCC</code>、DLL/ASAR 魔改或 <code>NODE_OPTIONS --require</code> / <code>LD_PRELOAD</code> 钩子），客户端反篡改会直接反杀；③ <strong>即使使用第三方 <code>ANTHROPIC_BASE_URL</code> 中转，也必须保持 <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code></strong>（<code>ces privacy apply</code>），否则 Claude Code 仍会向 Anthropic 官方直发上百条遥测/Statsig/Sentry 事件。</div>
           <p>旧号被封后，务必先在封号代理仍连通时执行 <code>reset-wizard</code>，让 <code>~/.ces-state/ban-ledger.json</code> 记录旧 IP 的 <code>/32</code> 与 <code>/24</code> 脱敏哈希，再切换全新住宅 IP。</p>
           {_cmd_block("第 1 步：关闭 Claude、IDE 与所有浏览器后执行封号一键深度清理", "ces reset-wizard --banned-slot slot-old --purge-all-claude-dir --apply", copy_lbl)}
           {_cmd_block("第 2 步：在代理客户端（或 CC Cage）切换全新住宅 IP，再对齐时区与确认 Git 邮箱", cmd_reset_step2, copy_lbl)}
@@ -338,6 +340,10 @@ def generate_manual_html(
           <details>
             <summary>Windows 上 Clash 开启 TUN（<code>stack: mixed</code>）后出现 <code>198.18.x.x</code> 超时或 Meta 路由 <code>Dead/Probe</code>？</summary>
             <p>Windows 默认将 <code>Meta</code> Wintun 虚拟网卡划入 <code>Public</code> 防火墙配置（默认入站拒绝），可能直接丢弃 <code>verge-mihomo.exe</code> 在 <code>mixed</code> 栈下的本机 TUN TCP 入站包（WFP Event ID 5157），导致死网关检测把 <code>198.18.0.2</code> 标为 <code>Unreachable</code>。<strong>解法</strong>：管理员运行 <code>v1.4.3+</code> 的 <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield" -WaitForTunSeconds 60</code>（自动放行仅限 <code>198.18.0.0/15 -&gt; 198.18.0.1</code> 的本机 TUN 入站规则、等待 Meta 就绪并补齐后置校验 <code>198.18.0.0/15</code> 路由；同时用 <code>ces clash-harden --apply</code> 将 <code>dns.listen</code> 锁死为 <code>127.0.0.1:1053</code>），再在 Clash 中开关一次 TUN 重建虚拟网卡即可。</p>
+          </details>
+          <details>
+            <summary>为什么建议改掉默认 <code>7890</code> 代理端口、禁用无签名注入插件、以及中转也要开 <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code>？</summary>
+            <p>Claude Desktop 客户端反欺诈模块（如 <code>umber-finch</code>）会检测本机高危默认代理监听端口（<code>7890/7891/1080/10808/10809</code>）与进程/ASAR 注入痕迹；而 Claude Code 即便配置了第三方 <code>ANTHROPIC_BASE_URL</code>，未开启 <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code> 时仍会向 Anthropic 官方直传上百条后台遥测事件。执行 <code>ces clash-harden --randomize-ports --apply</code> 与 <code>ces privacy apply</code> 即可零风险一步避坑。</p>
           </details>
           <details>
             <summary>为什么 TCP-only 节点的 STUN UDP 探针显示超时，但得分仍是 100？</summary>
@@ -440,12 +446,14 @@ def generate_manual_html(
           <h2>3. Domestic Direct Rules (5-Layer Policy) &amp; CC Cage Mode</h2>
           <p><code>ces clash-harden --apply</code> preserves safe custom domestic <code>PROCESS-NAME</code> and <code>DOMAIN-SUFFIX</code> <code>DIRECT</code> rules while strictly pinning Claude, anti-fraud, QUIC, STUN, and <code>MATCH</code> through your residential group.</p>
           {_cmd_block("Zero-restart Clash hardening (preserves custom domestic DIRECT rules)", "ces clash-harden --apply", copy_lbl)}
+          {_cmd_block("Move proxy ports off default 7890/1080/10808 to unused high ports (18000-48999) and auto-sync configs", "ces clash-harden --randomize-ports --apply", copy_lbl)}
           {_cmd_block("CC Cage VM Dual-Engine Bridge (detect / sync proxy chain / install sidebar plugin / doctor)", cmd_cage_bundle, copy_lbl)}
         </section>
 
         <section id="sec-reset" class="card searchable">
           <h2>4. Residue Cleanup &amp; Post-Ban 6-Step Rebuild</h2>
           <div class="callout warn"><strong>4 Server-Side Ban Red Lines (Even at 100/100):</strong> (1) Never pipe a personal Pro/Max OAuth/session token into a VPS/multi-user API relay; (2) Never reuse a shared/dirty residential pool IP (verify zero Google <code>/sorry</code> walls and zero <code>ipapi.is</code> 429s); (3) Always open Claude inside your isolated slot (Chrome or Firefox), never daily multi-profile Chrome; (4) Purchased accounts, risky virtual card BINs, and cross-device IP jumps trigger hard server-side bans.</div>
+          <div class="callout warn"><strong>3 Zero-Risk Client Anti-Tamper &amp; Telemetry Rules (<code>v1.5.1</code>):</strong> (1) Move local proxies off well-known ports <code>7890 / 7891 / 1080 / 10808 / 10809</code> via <code>ces clash-harden --randomize-ports --apply</code> (avoids local loopback port-scan labeling); (2) <strong>Never install unsigned spoofing/injection mods</strong> (<code>LiteLoaderCC</code>, DLL/ASAR hooks, <code>NODE_OPTIONS --require</code>, <code>LD_PRELOAD</code>); (3) <strong>Keep <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code> enabled even with a third-party <code>ANTHROPIC_BASE_URL</code> relay</strong> (<code>ces privacy apply</code>), otherwise Claude Code still sends ~100+ background telemetry events directly to Anthropic servers.</div>
           {_cmd_block("Step 1: Close Claude, IDEs & browsers, record banned IP hash, and wipe host residues", "ces reset-wizard --banned-slot slot-old --purge-all-claude-dir --apply", copy_lbl)}
           {_cmd_block("Step 2: Rotate to a fresh residential IP (different /24), align timezone & verify Git email", cmd_reset_step2, copy_lbl)}
           {_cmd_block("Step 3: Shred plaintext backups, empty OS Trash, and pass hard preflight gate", cmd_reset_step3, copy_lbl)}
@@ -462,6 +470,10 @@ def generate_manual_html(
           <details>
             <summary>Windows Clash TUN (<code>stack: mixed</code>) shows <code>198.18.x.x</code> timeouts or Meta route <code>Dead/Probe</code></summary>
             <p>Windows classifies the <code>Meta</code> Wintun adapter under the <code>Public</code> firewall profile (default inbound Block), which can drop Mihomo's local TUN TCP packets (WFP Event ID 5157) and trigger NUD dead-gateway failover. Run <code>scripts/windows/ipv4-guard.ps1 -Mode sync-interfaces -RunDir "$env:ProgramData\\ClaudeEnvShield" -WaitForTunSeconds 60</code> as Administrator (creates scoped local-only <code>CES-Allow-Mihomo-TUN-Mixed-Inbound</code>, waits for TUN Up, and adds + post-verifies the <code>198.18.0.0/15</code> route via <code>Find-NetRoute</code>; run <code>ces clash-harden --apply</code> to bind <code>dns.listen</code> to <code>127.0.0.1:1053</code>), then toggle Clash TUN Off -&gt; On once.</p>
+          </details>
+          <details>
+            <summary>Why avoid default proxy port <code>7890</code>, unsigned client mods, and missing <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code> on relays?</summary>
+            <p>Desktop anti-fraud checks (e.g., <code>umber-finch</code>) can flag default loopback proxy ports (<code>7890/7891/1080/10808/10809</code>) and unsigned process/ASAR injection hooks, while Claude Code still sends ~100+ background telemetry/Statsig/Sentry requests to official Anthropic endpoints even when <code>ANTHROPIC_BASE_URL</code> points to a relay unless <code>CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1</code> is set. Run <code>ces clash-harden --randomize-ports --apply</code> and <code>ces privacy apply</code>.</p>
           </details>
           <details>
             <summary>Windows Clash TUN conflicts with CC Cage TCP proxy nodes</summary>

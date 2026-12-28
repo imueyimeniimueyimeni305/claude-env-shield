@@ -342,6 +342,7 @@ _ADVISORY_DOCTOR_FINDINGS = frozenset(
         "webrtc_stun_unreachable",
         "egress_metadata_unavailable",
         "egress_ip_shared_pool_abused",
+        "default_proxy_port_fingerprint_exposed",
     }
 )
 

@@ -33,6 +33,7 @@ from .app_direct import AppDirectPolicy, FORBIDDEN_APP_DIRECT_BINARIES, is_forbi
 from .backup import BackupTransaction, atomic_write_text, restore_from_manifest
 from .clash_client import ClashClient, default_clash_verge_dir, load_yaml_file
 from .guard_config import (
+    HIGH_RISK_DEFAULT_PROXY_PORTS,
     QUIC_8443_REJECT_RULE,
     QUIC_REJECT_RULE,
     RESIDENTIAL_PINNED_DOMAINS,
@@ -43,6 +44,7 @@ from .guard_config import (
     build_stun_egress_rules,
     harden_clash_config,
     harden_clash_dns_config_yaml,
+    pick_non_default_high_port,
 )
 
 MARKER_BEGIN = "// CES_CLASH_HARDEN_V1_BEGIN"
@@ -181,6 +183,7 @@ def build_hardening_js_block(
     app_direct_paths: Sequence[str] = (),
     enable_auto_route: bool = True,
     listener_port: Optional[int] = 7898,
+    mixed_port: Optional[int] = None,
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
     inject_cn_geosite: bool = False,
     inject_cn_geoip: bool = False,
@@ -212,6 +215,8 @@ def build_hardening_js_block(
     if inject_cn_geoip:
         cn_direct_rules.append("GEOIP,CN,DIRECT")
     lport_js = str(int(listener_port)) if listener_port is not None else "null"
+    mport_js = str(int(mixed_port)) if (mixed_port is not None and int(mixed_port) > 0) else "null"
+    high_risk_ports_js = json.dumps(sorted(HIGH_RISK_DEFAULT_PROXY_PORTS))
     hosts_map: Dict[str, Any] = {}
     if resolved_first_hop_hosts:
         for dom, ips in resolved_first_hop_hosts.items():
@@ -265,6 +270,8 @@ def build_hardening_js_block(
         f"    const SENSITIVE_KWS = {json.dumps(sensitive_keywords, ensure_ascii=False)};\n"
         f"    const PRESERVE_CUSTOM_DIRECT = {'true' if preserve_custom_domestic_direct else 'false'};\n"
         f"    const LISTENER_PORT = {lport_js};\n"
+        f"    const MIXED_PORT_OVERRIDE = {mport_js};\n"
+        f"    const HIGH_RISK_DEFAULT_PORTS = new Set({high_risk_ports_js});\n"
         f"    const FIRST_HOP_HOSTS = {json.dumps(hosts_map, ensure_ascii=False)};\n"
         "    let hasResGroup = false;\n"
         "    const cleanedGroups = [];\n"
@@ -296,6 +303,11 @@ def build_hardening_js_block(
         "    const groupNames = new Set(cleanedGroups.map(g => g.name));\n"
         "    if (!nonResDailyGroup && UPSTREAM_GROUP && groupNames.has(UPSTREAM_GROUP) && UPSTREAM_GROUP !== RES_GROUP) {\n"
         "      nonResDailyGroup = UPSTREAM_GROUP;\n"
+        "    }\n"
+        "    if (MIXED_PORT_OVERRIDE !== null) {\n"
+        "      out['mixed-port'] = MIXED_PORT_OVERRIDE;\n"
+        "      if (HIGH_RISK_DEFAULT_PORTS.has(Number(out.port))) delete out.port;\n"
+        "      if (HIGH_RISK_DEFAULT_PORTS.has(Number(out['socks-port']))) delete out['socks-port'];\n"
         "    }\n"
         "    const corePorts = new Set([out['mixed-port'], out.port, out['socks-port']].map(Number).filter((n) => Number.isFinite(n) && n > 0));\n"
         "    if (hasResGroup && LISTENER_PORT !== null) {\n"
@@ -537,6 +549,8 @@ def hot_harden_clash_verge(
     app_direct_policy_path: Optional[Path] = None,
     enable_auto_route: bool = True,
     listener_port: Optional[int] = 7898,
+    mixed_port: Optional[int] = None,
+    randomize_ports: bool = False,
     resolve_domain_hops: bool = False,
     hosts_from_plan: Optional[Path] = None,
     auto_cn_direct: bool = True,
@@ -635,11 +649,21 @@ def hot_harden_clash_verge(
     if inject_cn_geoip:
         planned_cn_rules.append("GEOIP,CN,DIRECT")
 
+    eff_mixed_port: Optional[int] = int(mixed_port) if (mixed_port is not None and int(mixed_port) > 0) else None
+    eff_listener_port: Optional[int] = int(listener_port) if listener_port is not None else None
+    if randomize_ports:
+        if eff_mixed_port is None:
+            eff_mixed_port = pick_non_default_high_port()
+        eff_listener_port = pick_non_default_high_port(exclude=[eff_mixed_port])
+
     summary: Dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
         "discovered": discovered,
         "residential_group": residential_group,
         "upstream_group": upstream_group,
+        "listener_port": eff_listener_port,
+        "mixed_port": eff_mixed_port,
+        "randomized_ports": bool(randomize_ports),
         "enable_auto_route": enable_auto_route,
         "auto_cn_direct": auto_cn_direct,
         "auto_cn_direct_rules": planned_cn_rules,
@@ -691,7 +715,8 @@ def hot_harden_clash_verge(
         management_ips=mgmt_list,
         app_direct_paths=app_paths,
         enable_auto_route=enable_auto_route,
-        listener_port=listener_port,
+        listener_port=eff_listener_port,
+        mixed_port=eff_mixed_port,
         resolved_first_hop_hosts=resolved_hosts_map or None,
         inject_cn_geosite=inject_cn_geosite,
         inject_cn_geoip=inject_cn_geoip,
@@ -764,7 +789,8 @@ def hot_harden_clash_verge(
                 enable_auto_route=enable_auto_route,
                 preserve_process_direct_rules=True,
                 preserve_custom_domestic_direct=preserve_custom_domestic_direct,
-                listener_port=listener_port,
+                listener_port=eff_listener_port,
+                mixed_port=eff_mixed_port,
                 resolved_first_hop_hosts=resolved_hosts_map or None,
                 inject_cn_geosite=inject_cn_geosite,
                 inject_cn_geoip=inject_cn_geoip,
@@ -841,13 +867,15 @@ def hot_harden_clash_verge(
         if reloaded and client is None and pre_proxy_ok and pre_proxy_port and not skip_connectivity_check:
             from .probes import probe_http_proxy_egress
 
+            post_probe_port = eff_mixed_port if eff_mixed_port is not None else pre_proxy_port
             time.sleep(1.5)
-            _, post_res = probe_http_proxy_egress(f"http://127.0.0.1:{pre_proxy_port}", timeout=5.0)
+            _, post_res = probe_http_proxy_egress(f"http://127.0.0.1:{post_probe_port}", timeout=5.0)
             connectivity_verified = bool(post_res.get("ok"))
             if not connectivity_verified:
                 raise RuntimeError(
-                    "Post-harden proxy connectivity self-check failed (proxy worked before clash-harden but "
-                    "became unreachable after hot-reload); automatically rolled back to previous working Clash config."
+                    f"Post-harden proxy connectivity self-check failed on 127.0.0.1:{post_probe_port} "
+                    "(proxy worked before clash-harden but became unreachable after hot-reload); "
+                    "automatically rolled back to previous working Clash config."
                 )
 
         summary.update(

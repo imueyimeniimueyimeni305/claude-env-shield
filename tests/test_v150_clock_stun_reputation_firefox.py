@@ -54,11 +54,12 @@ def _setup_clean_home(tmp_path: Path) -> Path:
 
 
 def test_v150_version_consistency():
-    assert __version__ == "1.5.0"
+    ver_parts = tuple(int(x) for x in __version__.split(".")[:3])
+    assert ver_parts >= (1, 5, 0)
     plugin_json = json.loads((REPO_ROOT / "cage-plugin" / "claude-env-shield" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.5.0"
+    assert plugin_json["version"] == __version__
     server_src = (REPO_ROOT / "cage-plugin" / "claude-env-shield" / "server.py").read_text(encoding="utf-8")
-    assert '"version": "1.5.0"' in server_src
+    assert f'"version": "{__version__}"' in server_src
 
 
 def test_v150_mihomo_udp_false_stun_dual_layer_backstop_and_network_udp_reject(tmp_path: Path):

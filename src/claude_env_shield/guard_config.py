@@ -16,6 +16,7 @@ import copy
 import ipaddress
 import json
 from pathlib import Path
+import random
 import re
 import socket
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
@@ -462,6 +463,38 @@ def _insert_missing_cn_direct_rules(
     return out + to_add
 
 
+# Well-known default local proxy ports fingerprinted by client anti-fraud modules (e.g. port 7890 -> "clash", 1080/10808 -> SOCKS/sing-box)
+HIGH_RISK_DEFAULT_PROXY_PORTS = frozenset({7890, 7891, 1080, 10808, 10809})
+ADJACENT_DEFAULT_PROXY_PORTS = frozenset({7892, 7893, 7897, 7898, 1081, 20170, 20171, 20172, 9090, 9097})
+ALL_WELL_KNOWN_PROXY_PORTS = HIGH_RISK_DEFAULT_PROXY_PORTS | ADJACENT_DEFAULT_PROXY_PORTS
+
+
+def pick_non_default_high_port(
+    *,
+    exclude: Iterable[int] = (),
+    low: int = 18000,
+    high: int = 48999,
+    max_attempts: int = 80,
+) -> int:
+    """Pick an unused non-default high TCP port on 127.0.0.1 avoiding all well-known proxy ports."""
+    forbidden = set(ALL_WELL_KNOWN_PROXY_PORTS) | {int(p) for p in exclude}
+    rng = random.SystemRandom()
+    for _ in range(max_attempts):
+        cand = rng.randint(low, high)
+        if cand in forbidden:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", cand))
+                return cand
+            except OSError:
+                continue
+    for cand in range(low, high + 1):
+        if cand not in forbidden:
+            return cand
+    return 28523
+
+
 def _tighten_dns_listen(raw_listen: Any, *, allow_lan: bool = False) -> str:
     """Bind Clash/Mihomo DNS listener to 127.0.0.1 when allow-lan is disabled (prevents LAN port 1053 exposure)."""
     s = str(raw_listen or "").strip()
@@ -487,6 +520,7 @@ def harden_clash_config(
     preserve_custom_domestic_direct: bool = False,
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
     listener_port: Optional[int] = 7898,
+    mixed_port: Optional[int] = None,
     resolved_first_hop_hosts: Optional[Dict[str, Sequence[str]]] = None,
     inject_cn_geosite: bool = False,
     inject_cn_geoip: bool = False,
@@ -544,6 +578,12 @@ def harden_clash_config(
 
     if non_res_daily_group is None and upstream_group and upstream_group in group_names_present and upstream_group != residential_group:
         non_res_daily_group = upstream_group
+
+    if mixed_port is not None and int(mixed_port) > 0:
+        out["mixed-port"] = int(mixed_port)
+        for legacy_k in ("port", "socks-port"):
+            if _safe_int_port(out.get(legacy_k)) in HIGH_RISK_DEFAULT_PROXY_PORTS:
+                out.pop(legacy_k, None)
 
     occupied_core_ports = {
         _safe_int_port(out.get(k)) for k in ("mixed-port", "port", "socks-port") if _safe_int_port(out.get(k)) > 0

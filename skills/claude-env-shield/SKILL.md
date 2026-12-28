@@ -3,7 +3,7 @@ name: claude-env-shield
 description: All-in-one local environment audit, auto-discovered proxy/Clash config, backup-first residue cleanup, multi-slot identity switching, isolated browser launcher, 0-100 health scoring, 401/403/429/529 triage, and cross-platform fail-closed egress guard for Claude & Claude Code.
 ---
 
-# claude-env-shield Agent Skill (v1.5.0)
+# claude-env-shield Agent Skill (v1.5.1)
 
 You are operating the `claude-env-shield` (`ces`) toolkit to help a user audit, clean, align, isolate, or harden their environment for Claude / Claude Code.
 
@@ -33,5 +33,5 @@ You are operating the `claude-env-shield` (`ces`) toolkit to help a user audit, 
 - **Granular Sessions**: `ces sessions list` | `ces sessions prune --older-than-days 30 --apply`
 - **Identity Slots & Browser**: `ces identity save|list|switch|delete` | `ces browser launch --slot <name> [--browser chrome|edge|firefox]` | `ces browser clean-sites --apply`
 - **Error Triage & CLI/OS**: `ces triage --code 401|403|429|529 --run-probes` | `ces cli-check` | `ces align --from-proxy` | `ces align --tz <IANA_TIMEZONE>`
-- **Clash Hot-Harden & Opt-In App-Direct**: `ces clash-harden --apply` | `ces app-direct init --presets <opt-in-presets> --policy <path>` | `ces app-direct learn --policy <path> --runtime-yaml <yaml> --first-hop <ip> --core-exe <exe> --apply-firewall --daemon` | `scripts/windows/replicate-protection.ps1`
+- **Clash Hot-Harden & Opt-In App-Direct**: `ces clash-harden --apply` | `ces clash-harden --randomize-ports --apply` | `ces app-direct init --presets <opt-in-presets> --policy <path>` | `ces app-direct learn --policy <path> --runtime-yaml <yaml> --first-hop <ip> --core-exe <exe> --apply-firewall --daemon` | `scripts/windows/replicate-protection.ps1`
 - **Fail-Closed Guard**: `ces guard-plan --clash-yaml <yaml> --out-dir <dir>` | `scripts/windows/ipv6-guard.ps1` | `scripts/windows/ipv4-guard.ps1` | `scripts/windows/fault-acceptance.ps1` | `scripts/windows/app-direct-daemon.ps1` | `scripts/macos/pf-guard.sh` | `scripts/linux/nft-guard.sh`

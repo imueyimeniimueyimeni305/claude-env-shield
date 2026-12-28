@@ -743,6 +743,130 @@ def _inspect_anthropic_base_url(
     }
 
 
+def _query_os_listening_local_ports(platform_name: Optional[str] = None) -> List[int]:
+    """Read-only lookup of local TCP LISTEN ports via OS tables (zero active socket probes)."""
+    plat = platform_name or sys.platform
+    ports: set[int] = set()
+    try:
+        if plat == "win32" and sys.platform == "win32":
+            raw = _run_ps(
+                "@(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | "
+                "Select-Object -ExpandProperty LocalPort -Unique) | ConvertTo-Json -Compress",
+                timeout=6,
+            )
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, int):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    for p in parsed:
+                        try:
+                            ports.add(int(p))
+                        except (TypeError, ValueError):
+                            pass
+        elif plat == "darwin" and sys.platform == "darwin":
+            proc = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=6)
+            for m in re.finditer(r":(\d+)\s+\(LISTEN\)", proc.stdout):
+                ports.add(int(m.group(1)))
+        elif plat.startswith("linux") and sys.platform.startswith("linux"):
+            proc = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True, timeout=6)
+            for line in proc.stdout.splitlines():
+                toks = line.split()
+                if len(toks) >= 4 and ":" in toks[3]:
+                    p_str = toks[3].rsplit(":", 1)[-1]
+                    if p_str.isdigit():
+                        ports.add(int(p_str))
+    except Exception:
+        pass
+    return sorted(ports)
+
+
+def inspect_local_proxy_port_exposure(
+    clash_info: Dict[str, Any],
+    *,
+    live_check: bool = False,
+    platform_name: Optional[str] = None,
+    proxy_url: str = "",
+) -> Dict[str, Any]:
+    """Audit well-known default proxy ports (7890/7891/1080/10808/10809) fingerprinted by client anti-fraud modules."""
+    from .guard_config import ADJACENT_DEFAULT_PROXY_PORTS, HIGH_RISK_DEFAULT_PROXY_PORTS
+
+    rt_f = (clash_info.get("runtime_file") or {}) if isinstance(clash_info, dict) else {}
+    cfg_ports = [int(p) for p in (rt_f.get("configured_proxy_ports") or []) if isinstance(p, int)]
+    if proxy_url and proxy_url.strip().lower() not in ("direct", "auto", "none"):
+        try:
+            u = urllib.parse.urlparse(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+            if (u.hostname or "").strip().lower() in ("127.0.0.1", "localhost", "::1") and u.port:
+                cfg_ports.append(int(u.port))
+        except Exception:
+            pass
+    live_ports = _query_os_listening_local_ports(platform_name=platform_name) if live_check else []
+
+    high_risk_cfg = sorted(p for p in cfg_ports if p in HIGH_RISK_DEFAULT_PROXY_PORTS)
+    high_risk_live = sorted(p for p in live_ports if p in HIGH_RISK_DEFAULT_PROXY_PORTS)
+    high_risk_all = sorted(set(high_risk_cfg) | set(high_risk_live))
+    adjacent_all = sorted(p for p in cfg_ports if p in ADJACENT_DEFAULT_PROXY_PORTS)
+    return {
+        "live_checked": bool(live_check),
+        "configured_proxy_ports": sorted(set(cfg_ports)),
+        "high_risk_default_ports": high_risk_all,
+        "high_risk_listening_ports": high_risk_live,
+        "adjacent_default_ports": adjacent_all,
+        "exposed": len(high_risk_all) > 0,
+    }
+
+
+def inspect_client_injection_risks(
+    *,
+    env: Optional[Dict[str, str]] = None,
+    home: Optional[Path] = None,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only check for active process-injection env hooks or unsigned client-mod directories."""
+    plat = platform_name or sys.platform
+    env_map = env if env is not None else dict(os.environ)
+    h_eff = home or Path.home()
+
+    suspicious_env: List[str] = []
+    node_opts = str(env_map.get("NODE_OPTIONS") or "")
+    if re.search(r"(?i)(?:^|\s)(?:--require|-r|--import|--loader)(?:\s|=)", node_opts):
+        suspicious_env.append("NODE_OPTIONS(preload_hook)")
+    if str(env_map.get("LD_PRELOAD") or "").strip():
+        suspicious_env.append("LD_PRELOAD")
+    if str(env_map.get("DYLD_INSERT_LIBRARIES") or "").strip():
+        suspicious_env.append("DYLD_INSERT_LIBRARIES")
+
+    mod_dirs_found: List[str] = []
+    mod_candidates: List[Path] = []
+    if plat == "win32":
+        appdata = Path(os.environ.get("APPDATA", str(h_eff / "AppData" / "Roaming"))) if home is None else (h_eff / "AppData" / "Roaming")
+        localapp = Path(os.environ.get("LOCALAPPDATA", str(h_eff / "AppData" / "Local"))) if home is None else (h_eff / "AppData" / "Local")
+        mod_candidates = [
+            appdata / "LiteLoaderCC",
+            localapp / "LiteLoaderCC",
+            h_eff / ".liteloader-cc",
+        ]
+    elif plat == "darwin":
+        mod_candidates = [
+            h_eff / "Library" / "Application Support" / "LiteLoaderCC",
+            h_eff / ".liteloader-cc",
+        ]
+    else:
+        mod_candidates = [
+            h_eff / ".config" / "LiteLoaderCC",
+            h_eff / ".liteloader-cc",
+        ]
+    for cand in mod_candidates:
+        if cand.exists():
+            mod_dirs_found.append(cand.name)
+
+    return {
+        "suspicious_env_hooks": suspicious_env,
+        "unsigned_mod_dirs": sorted(set(mod_dirs_found)),
+        "detected": bool(suspicious_env or mod_dirs_found),
+    }
+
+
 def inspect_os_locale_and_timezone(platform_name: Optional[str] = None) -> Dict[str, Any]:
     """Collect OS display language, culture/locale, timezone, and home region (read-only)."""
     plat = platform_name or sys.platform
@@ -1066,6 +1190,8 @@ def run_doctor(
     expected_claude_exes: Optional[Sequence[str]] = None,
     expected_browser_exes: Optional[Sequence[str]] = None,
     env_override: Optional[Dict[str, str]] = None,
+    port_exposure_override: Optional[Dict[str, Any]] = None,
+    injection_audit_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run a full read-only environment health, alignment, and 0-100 scoring check.
 
@@ -1448,6 +1574,14 @@ def run_doctor(
             f"Missing official Claude Code privacy flags: {', '.join(privacy.get('missing_flags', []))}.",
             "Run `ces privacy apply` to write opt-out flags into ~/.claude/settings.json.",
         )
+        if base_url_check.get("is_third_party"):
+            penalize(
+                "third_party_relay_telemetry_leak_risk",
+                10,
+                f"Third-party ANTHROPIC_BASE_URL ('{base_url_check.get('host')}') is active while CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 is missing: "
+                "Claude Code still transmits ~100+ background telemetry/Statsig/Sentry events directly to Anthropic official servers!",
+                "Run `ces privacy apply` immediately and ensure CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 is exported in your shell/IDE wrapper.",
+            )
     perms_iso = privacy.get("permissions_isolation") or {}
     if isinstance(perms_iso, dict) and not perms_iso.get("all_isolated"):
         penalize(
@@ -1566,6 +1700,47 @@ def run_doctor(
         extra_notes.append(
             f"Clash dns.listen is bound to wildcard '{rt_f_all.get('dns_listen')}' while allow-lan is false, which can expose DNS port 1053 on LAN interfaces. "
             "Re-run `ces clash-harden --apply` (v1.4.3+) to bind dns.listen strictly to 127.0.0.1:1053."
+        )
+
+    port_exposure = (
+        dict(port_exposure_override)
+        if port_exposure_override is not None
+        else inspect_local_proxy_port_exposure(
+            clash_info,
+            live_check=(home is None),
+            platform_name=plat,
+            proxy_url=eff_proxy_url,
+        )
+    )
+    if port_exposure.get("exposed"):
+        hr_ports = ", ".join(str(p) for p in (port_exposure.get("high_risk_default_ports") or []))
+        penalize(
+            "default_proxy_port_fingerprint_exposed",
+            8,
+            f"Well-known default proxy port(s) ({hr_ports}) are configured or listening on localhost (directly scanned/labeled as 'clash' or proxy by client anti-fraud modules such as umber-finch).",
+            "Move Clash mixed-port & residential listener to unused non-default high ports (18000-48999) via `ces clash-harden --randomize-ports --apply`.",
+        )
+    elif port_exposure.get("adjacent_default_ports"):
+        adj_ports = ", ".join(str(p) for p in port_exposure["adjacent_default_ports"])
+        extra_notes.append(
+            f"Proxy uses adjacent default port(s) ({adj_ports}). For extra local port-scan hygiene, you can randomize to unused high ports (18000-48999) via `ces clash-harden --randomize-ports --apply`."
+        )
+
+    injection_audit = (
+        dict(injection_audit_override)
+        if injection_audit_override is not None
+        else inspect_client_injection_risks(env=env_override, home=home, platform_name=plat)
+    )
+    if injection_audit.get("detected"):
+        inj_items = ", ".join(
+            list(injection_audit.get("suspicious_env_hooks") or [])
+            + list(injection_audit.get("unsigned_mod_dirs") or [])
+        )
+        penalize(
+            "unsigned_client_injection_detected",
+            10,
+            f"Active process-injection env hook or unsigned client-mod folder detected ({inj_items}); desktop anti-tamper checks scan for DLL/ASAR injection and spoofing mods can trigger bans.",
+            "Remove unsigned spoofing/injection plugins and unset NODE_OPTIONS/LD_PRELOAD/DYLD_INSERT_LIBRARIES hooks; rely on clean OS/network isolation instead.",
         )
 
     fw_guard: Optional[Dict[str, Any]] = {"skipped": True} if skip_firewall else None
@@ -1742,6 +1917,8 @@ def run_doctor(
         "conflicting_apps_audit": conflict_audit,
         "claude_cli": cli_info,
         "clash": clash_info,
+        "proxy_port_exposure": port_exposure,
+        "client_injection_audit": injection_audit,
         "firewall_guard": fw_guard,
         "scheduled_task_security": task_security,
         "local_residues": residue_summary,
