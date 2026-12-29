@@ -776,6 +776,20 @@ def _scrub_sqlite_with_integrity_proof(
                 removed_by_table[table] = cnt
                 total_deleted += cnt
 
+            # 3. Verify 100% equality of all non-target rows BEFORE orphan FK cascade cleanup
+            #    (prevents false failure when extra_cleanup_sql legitimately removes orphan child rows
+            #    in a table like `visited_links` whose `link_url_id` pointed to a deleted Claude URL)
+            for table, (where, params, order_col) in combined_predicates.items():
+                after_hash = _hash_query_rows(
+                    conn,
+                    f"SELECT * FROM {table} WHERE NOT ({where}) ORDER BY {order_col}",
+                    params,
+                )
+                if after_hash != before_hashes[table]:
+                    raise RuntimeError(
+                        f"Integrity verification failed on {db_path.name}:{table}; live database untouched."
+                    )
+
             for sql in extra_cleanup_sql:
                 try:
                     conn.execute(sql)
@@ -787,17 +801,12 @@ def _scrub_sqlite_with_integrity_proof(
                 conn.execute(tsql)
             conn.commit()
 
-            # 3. Hash every non-target row AFTER deletion & assert 100% equality
-            for table, (where, params, order_col) in combined_predicates.items():
-                after_hash = _hash_query_rows(
-                    conn,
-                    f"SELECT * FROM {table} WHERE NOT ({where}) ORDER BY {order_col}",
-                    params,
+            # 3b. Run SQLite structural integrity check after cascade cleanup & trigger restoration
+            ic_rows = conn.execute("PRAGMA integrity_check").fetchall()
+            if ic_rows != [("ok",)]:
+                raise RuntimeError(
+                    f"SQLite PRAGMA integrity_check failed on {db_path.name}; live database untouched."
                 )
-                if after_hash != before_hashes[table]:
-                    raise RuntimeError(
-                        f"Integrity verification failed on {db_path.name}:{table}; live database untouched."
-                    )
 
             # Flush WAL journal frames back into the primary SQLite file BEFORE closing/copying,
             # preventing silent loss of deletions on WAL-mode DBs (Firefox places.sqlite, Chrome Cookies).

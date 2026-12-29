@@ -35,8 +35,9 @@ from claude_env_shield.guard_config import (
 )
 
 
-def test_version_bumped_to_1_5_2() -> None:
-    assert __version__ == "1.5.2"
+def test_version_at_least_1_5_2() -> None:
+    parts = tuple(int(p) for p in __version__.split(".")[:3])
+    assert parts >= (1, 5, 2)
 
 
 def test_direct_nameserver_preserved_for_domestic_direct_and_empty_in_strict_mode() -> None:

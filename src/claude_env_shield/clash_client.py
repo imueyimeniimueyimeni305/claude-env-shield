@@ -492,7 +492,10 @@ class ClashClient:
             try:
                 return self._request_pipe(method, path, payload)
             except OSError:
-                # Fallback-discover live Clash Verge Rev Service Mode pipe when YAML retains stale sidecar pipe
+                # Fallback-discover live Clash Verge Rev Service Mode pipe when YAML retains stale sidecar pipe.
+                # Only retry other pipes on transport-level OSError: if a live pipe connects and returns an HTTP
+                # 4xx/5xx RuntimeError (e.g. HTTP 400 SAFE_PATHS), keep self.pipe_path pinned to that live pipe
+                # and propagate RuntimeError immediately so reload_config() can retry inline `{"payload": ...}`!
                 orig_pipe = self.pipe_path
                 for cand_pipe in discover_live_windows_mihomo_pipes():
                     if cand_pipe.lower() == orig_pipe.lower():
@@ -500,7 +503,7 @@ class ClashClient:
                     try:
                         self.pipe_path = cand_pipe
                         return self._request_pipe(method, path, payload)
-                    except Exception:
+                    except OSError:
                         continue
                 self.pipe_path = orig_pipe
                 if not self.http_controller:
@@ -509,7 +512,8 @@ class ClashClient:
             try:
                 return self._request_unix(method, path, payload)
             except OSError:
-                # Fallback-discover live macOS/Linux Clash Verge Rev / Mihomo Unix sockets when YAML retains stale path
+                # Fallback-discover live macOS/Linux Clash Verge Rev / Mihomo Unix sockets when YAML retains stale path.
+                # Propagate HTTP RuntimeErrors from a live socket so reload_config() can fall back to `{"payload": ...}`.
                 orig_sock = self.unix_socket
                 for cand_sock in discover_live_unix_mihomo_sockets(extra_dirs=self._extra_socket_dirs):
                     if cand_sock == orig_sock:
@@ -517,7 +521,7 @@ class ClashClient:
                     try:
                         self.unix_socket = cand_sock
                         return self._request_unix(method, path, payload)
-                    except Exception:
+                    except OSError:
                         continue
                 self.unix_socket = orig_sock
                 if not self.http_controller:

@@ -72,10 +72,10 @@ class BackupTransaction:
         idx = len(self.entries) + 1
         dst = self._dest_for(src, idx)
         if src.is_dir():
-            shutil.copytree(src, dst, symlinks=True, ignore_dangling_symlinks=True)
+            shutil.copytree(_win_long_path(src), _win_long_path(dst), symlinks=True, ignore_dangling_symlinks=True)
             digest = None
         else:
-            shutil.copy2(src, dst)
+            shutil.copy2(_win_long_path(src), _win_long_path(dst))
             digest = sha256_file(src)
         entry = {
             "index": idx,
@@ -106,19 +106,23 @@ class BackupTransaction:
                 return 0
         total = 0
         seen = 0
-        for root, dirs, files in os.walk(src, followlinks=False):
-            dirs[:] = [
-                d
-                for d in dirs
-                if not (Path(root) / d).is_symlink()
-                and not (getattr(os.lstat(Path(root) / d), "st_file_attributes", 0) & 0x400)
-            ]
+        for root, dirs, files in os.walk(_win_long_path(src), followlinks=False):
+            keep_dirs: List[str] = []
+            for d in dirs:
+                dp = os.path.join(root, d)
+                try:
+                    st_d = os.lstat(dp)
+                    if not os.path.islink(dp) and not (getattr(st_d, "st_file_attributes", 0) & 0x400):
+                        keep_dirs.append(d)
+                except OSError:
+                    pass
+            dirs[:] = keep_dirs
             for fname in files:
                 seen += 1
                 if seen > max_entries:
                     return stop_after_bytes + 1
                 try:
-                    total += (Path(root) / fname).stat().st_size
+                    total += os.lstat(os.path.join(root, fname)).st_size
                 except OSError:
                     pass
                 if total > stop_after_bytes:
@@ -177,20 +181,25 @@ class BackupTransaction:
                         def _skip_junctions(dirpath: str, names: List[str]) -> List[str]:
                             ignored: List[str] = []
                             for nm in names:
-                                p_item = Path(dirpath) / nm
                                 try:
-                                    st_i = p_item.lstat()
+                                    st_i = os.lstat(os.path.join(dirpath, nm))
                                     if getattr(st_i, "st_file_attributes", 0) & 0x400:
                                         ignored.append(nm)
                                 except OSError:
                                     pass
                             return ignored
 
-                        shutil.copytree(src, dst, symlinks=True, ignore_dangling_symlinks=True, ignore=_skip_junctions)
+                        shutil.copytree(
+                            _win_long_path(src),
+                            _win_long_path(dst),
+                            symlinks=True,
+                            ignore_dangling_symlinks=True,
+                            ignore=_skip_junctions,
+                        )
                     elif src.is_symlink():
-                        shutil.copy2(src, dst, follow_symlinks=False)
+                        shutil.copy2(_win_long_path(src), _win_long_path(dst), follow_symlinks=False)
                     else:
-                        shutil.copy2(src, dst)
+                        shutil.copy2(_win_long_path(src), _win_long_path(dst))
                     backup_copied = True
                 except OSError:
                     backup_copied = False
@@ -338,6 +347,20 @@ def send_to_recycle_bin(path: Path) -> bool:
         return False
 
 
+def _win_long_path(path: Any) -> str:
+    """Return a Windows extended-length path (`\\\\?\\...` or `\\\\?\\UNC\\...`) so >260-char
+    Electron/Chromium backup paths never fail with WinError 3 during size audit, shred, or removal."""
+    raw = os.fspath(path)
+    if sys.platform != "win32":
+        return raw
+    if raw.startswith(("\\\\?\\", "\\\\.\\")):
+        return raw
+    abs_p = os.path.abspath(raw)
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p.lstrip("\\")
+    return "\\\\?\\" + abs_p
+
+
 def list_backup_runs(backup_root: Path) -> Dict[str, Any]:
     """List timestamped ~/.ces-backups run directories with sizes (for post-ban hygiene audit)."""
     runs: List[Dict[str, Any]] = []
@@ -346,7 +369,13 @@ def list_backup_runs(backup_root: Path) -> Dict[str, Any]:
         for child in sorted(backup_root.iterdir()):
             if not child.is_dir():
                 continue
-            size = sum(f.stat().st_size for f in child.rglob("*") if f.is_file())
+            size = 0
+            for dirpath, _dirnames, filenames in os.walk(_win_long_path(child), followlinks=False):
+                for fname in filenames:
+                    try:
+                        size += os.lstat(os.path.join(dirpath, fname)).st_size
+                    except OSError:
+                        pass
             total_bytes += size
             runs.append(
                 {
@@ -365,34 +394,50 @@ def list_backup_runs(backup_root: Path) -> Dict[str, Any]:
 
 
 def _shred_and_remove_tree(root: Path, *, shred: bool = False) -> None:
-    """Remove a directory tree cleanly: handles Windows READONLY bits, avoids junction traversal,
-    and zero-overwrites regular files before unlinking when `shred=True`."""
+    """Remove a directory tree cleanly: handles Windows >260-char MAX_PATH (`\\\\?\\`),
+    READONLY bits, avoids junction traversal, and zero-overwrites regular files before
+    unlinking when `shred=True`."""
     import stat
 
+    walk_root = _win_long_path(root)
+
+    def _is_reparse_str(p_str: str) -> bool:
+        try:
+            st = os.lstat(p_str)
+            if stat.S_ISLNK(st.st_mode):
+                return True
+            if getattr(st, "st_file_attributes", 0) & 0x400:
+                return True
+        except OSError:
+            pass
+        return False
+
     if shred:
-        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-            dp = Path(dirpath)
+        for dirpath, dirnames, filenames in os.walk(walk_root, topdown=True, followlinks=False):
             # Never recurse into symlinked or Windows junction subdirectories
             keep_dirs: List[str] = []
             for dname in dirnames:
-                sub = dp / dname
-                if _is_reparse_point(sub):
+                sub_str = os.path.join(dirpath, dname)
+                if _is_reparse_str(sub_str):
                     try:
-                        os.rmdir(sub) if (sub.is_dir() and not sub.is_symlink()) else sub.unlink()
+                        if os.path.isdir(sub_str) and not os.path.islink(sub_str):
+                            os.rmdir(sub_str)
+                        else:
+                            os.unlink(sub_str)
                     except OSError:
                         pass
                 else:
                     keep_dirs.append(dname)
             dirnames[:] = keep_dirs
             for fname in filenames:
-                fp = dp / fname
-                if _is_reparse_point(fp):
+                fp_str = os.path.join(dirpath, fname)
+                if _is_reparse_str(fp_str):
                     continue
                 try:
-                    os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
-                    size = fp.stat().st_size
+                    os.chmod(fp_str, stat.S_IWRITE | stat.S_IREAD)
+                    size = os.lstat(fp_str).st_size
                     if size > 0:
-                        with open(fp, "r+b") as fh:
+                        with open(fp_str, "r+b") as fh:
                             remaining = size
                             chunk = b"\x00" * min(remaining, 65536)
                             while remaining > 0:
@@ -408,15 +453,15 @@ def _shred_and_remove_tree(root: Path, *, shred: bool = False) -> None:
                     pass
 
     def _on_rm_error(func: Any, fpath: str, exc_info: Any) -> None:
+        lp = _win_long_path(fpath)
         try:
-            p_err = Path(fpath)
-            if not _is_reparse_point(p_err):
-                os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
-            func(fpath)
+            if not _is_reparse_str(lp):
+                os.chmod(lp, stat.S_IWRITE | stat.S_IREAD)
+            func(lp)
         except OSError:
             raise
 
-    shutil.rmtree(root, onerror=_on_rm_error)
+    shutil.rmtree(walk_root, onerror=_on_rm_error)
 
 
 def purge_backup_runs(
@@ -489,8 +534,8 @@ def restore_from_manifest(manifest_path: Path) -> List[Dict[str, Any]]:
                     aside = orig.with_name(f"{orig.name}.pre-restore-{stamp}-{cnt:02d}")
                     cnt += 1
                 shutil.move(str(orig), str(aside))
-            shutil.copytree(backup, orig, symlinks=True, ignore_dangling_symlinks=True)
+            shutil.copytree(_win_long_path(backup), _win_long_path(orig), symlinks=True, ignore_dangling_symlinks=True)
         else:
-            shutil.copy2(backup, orig)
+            shutil.copy2(_win_long_path(backup), _win_long_path(orig))
         restored.append({"original_path": str(orig), "status": "restored"})
     return restored
