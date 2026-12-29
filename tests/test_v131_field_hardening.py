@@ -157,7 +157,7 @@ def test_v131_dns_config_yaml_hardening_fake_ip_range6_strip_and_known_domestic_
     hard_dns_file = yaml.safe_load((cdir / "dns_config.yaml").read_text(encoding="utf-8"))
     assert hard_dns_file["ipv6"] is False
     assert "fake-ip-range6" not in hard_dns_file
-    assert hard_dns_file["direct-nameserver"] == []
+    assert hard_dns_file["direct-nameserver"] == list(guard_config.DEFAULT_DIRECT_DOH_SERVERS)
 
     # JS override block strips fake-ip-range6 and mirrors exact known PROCESS-NAME behavior in Node VM
     if shutil.which("node"):

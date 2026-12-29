@@ -46,6 +46,13 @@ DEFAULT_BOOTSTRAP_DOH_SERVERS = (
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
 )
+# Domestic encrypted DoH used ONLY by Mihomo `direct-nameserver` for connections that ALREADY matched a
+# DIRECT rule (domestic apps & CN websites). Keeps domestic software 100% online even if the proxy fails,
+# while AI & overseas traffic continues resolving exclusively via encrypted proxy `nameserver`!
+DEFAULT_DIRECT_DOH_SERVERS = (
+    "https://223.5.5.5/dns-query",
+    "https://doh.pub/dns-query",
+)
 # Literal-IP encrypted DoH for Mihomo `default-nameserver` (cannot contain domain names like doh.pub)
 DEFAULT_BOOTSTRAP_IP_DOH_SERVERS = (
     "https://223.5.5.5/dns-query",
@@ -772,9 +779,16 @@ def harden_clash_config(
                 if str(f).strip().lower() not in ("*", "+", "+.*", "+.*.*", "**", "geosite:cn", "stun.*")
             ]
         dns["nameserver"] = pinned
-        dns["proxy-server-nameserver"] = list(DEFAULT_BOOTSTRAP_DOH_SERVERS) if has_domain_hop else list(pinned)
+        dns["proxy-server-nameserver"] = (
+            list(DEFAULT_BOOTSTRAP_DOH_SERVERS)
+            if (has_domain_hop or preserve_custom_domestic_direct)
+            else list(pinned)
+        )
         dns["proxy-server-nameserver-policy"] = {}
-        dns["direct-nameserver"] = []
+        # When domestic DIRECT rules are preserved, populate `direct-nameserver` with encrypted domestic DoH
+        # so Mihomo resolves DIRECT-matched domestic apps/websites directly without depending on the proxy
+        # node (prevents whole-machine domestic blackout when a residential exit drops, with zero overseas DNS leak).
+        dns["direct-nameserver"] = list(DEFAULT_DIRECT_DOH_SERVERS) if preserve_custom_domestic_direct else []
         dns["direct-nameserver-follow-policy"] = False
         dns["respect-rules"] = False
         dns["nameserver-policy"] = {}
@@ -821,6 +835,7 @@ def harden_clash_dns_config_yaml(
     cfg: Dict[str, Any],
     *,
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
+    preserve_domestic_direct_dns: bool = True,
 ) -> Dict[str, Any]:
     """Harden Clash Verge Rev's standalone `dns_config.yaml` (eliminates ipv6: true & fake-ip-range6 override drift)."""
     out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
@@ -838,7 +853,7 @@ def harden_clash_dns_config_yaml(
     out["nameserver"] = list(doh_servers)
     out["proxy-server-nameserver"] = list(DEFAULT_BOOTSTRAP_DOH_SERVERS)
     out["proxy-server-nameserver-policy"] = {}
-    out["direct-nameserver"] = []
+    out["direct-nameserver"] = list(DEFAULT_DIRECT_DOH_SERVERS) if preserve_domestic_direct_dns else []
     out["direct-nameserver-follow-policy"] = False
     out["respect-rules"] = False
     out["nameserver-policy"] = {}

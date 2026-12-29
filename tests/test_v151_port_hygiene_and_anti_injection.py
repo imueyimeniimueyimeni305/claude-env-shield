@@ -59,11 +59,10 @@ def _setup_clean_home(tmp_path: Path, *, include_privacy: bool = True, extra_env
 
 
 def test_v151_version_consistency():
-    assert __version__ == "1.5.1"
     plugin_json = json.loads((REPO_ROOT / "cage-plugin" / "claude-env-shield" / "plugin.json").read_text(encoding="utf-8"))
-    assert plugin_json["version"] == "1.5.1"
+    assert plugin_json["version"] == __version__
     server_src = (REPO_ROOT / "cage-plugin" / "claude-env-shield" / "server.py").read_text(encoding="utf-8")
-    assert '"version": "1.5.1"' in server_src
+    assert f'"version": "{__version__}"' in server_src
 
 
 def test_v151_pick_non_default_high_port_and_yaml_js_parity():

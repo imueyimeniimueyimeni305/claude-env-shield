@@ -380,6 +380,7 @@ def build_hardening_js_block(
         "    const filteredExisting = existingRules.filter((r) => !managedSet.has(String(r).trim()));\n"
         "    const rewritten = __cesRewriteRules(filteredExisting);\n"
         "    const promotedProcRules = [];\n"
+        "    const seenProcLow = new Set(APP_DIRECT_RULES.map((r) => String(r).trim().toLowerCase()));\n"
         "    const remainingRules = [];\n"
         "    for (const r of rewritten) {\n"
         "      const ps = String(r).split(',').map((s) => s.trim());\n"
@@ -390,7 +391,11 @@ def build_hardening_js_block(
         "        (kind0 === 'PROCESS-NAME' && ((PRESERVE_CUSTOM_DIRECT && !__cesIsForbiddenBin(ps[1])) || TRUSTED_PROC_NAMES.has(ps[1].toLowerCase())))\n"
         "      );\n"
         "      if (isPromotableProc) {\n"
-        "        promotedProcRules.push(r);\n"
+        "        const lowKey = String(r).trim().toLowerCase();\n"
+        "        if (!seenProcLow.has(lowKey)) {\n"
+        "          seenProcLow.add(lowKey);\n"
+        "          promotedProcRules.push(r);\n"
+        "        }\n"
         "      } else {\n"
         "        remainingRules.push(r);\n"
         "      }\n"
@@ -427,6 +432,7 @@ def build_hardening_js_block(
         "    }\n"
         "    const dohGroup = (UPSTREAM_GROUP && (groupNames.size === 0 || groupNames.has(UPSTREAM_GROUP))) ? UPSTREAM_GROUP : ((RES_GROUP && (groupNames.size === 0 || groupNames.has(RES_GROUP))) ? RES_GROUP : null);\n"
         "    const bareDoh = ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
+        "    const directCnDoh = ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query'];\n"
         "    const bootstrapDoh = ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
         "    const bootstrapIpDoh = ['https://223.5.5.5/dns-query', 'https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'];\n"
         "    const doh = dohGroup ? bareDoh.map((u) => `${u}#${dohGroup}`) : bareDoh;\n"
@@ -459,9 +465,9 @@ def build_hardening_js_block(
         "      'use-hosts': hasPinnedHosts,\n"
         "      ...(prevFakeFilter !== undefined ? { 'fake-ip-filter': prevFakeFilter } : {}),\n"
         "      nameserver: doh,\n"
-        "      'proxy-server-nameserver': hasDomainFirstHop ? bootstrapDoh : doh,\n"
+        "      'proxy-server-nameserver': (hasDomainFirstHop || PRESERVE_CUSTOM_DIRECT) ? bootstrapDoh : doh,\n"
         "      'proxy-server-nameserver-policy': {},\n"
-        "      'direct-nameserver': [],\n"
+        "      'direct-nameserver': PRESERVE_CUSTOM_DIRECT ? directCnDoh : [],\n"
         "      'direct-nameserver-follow-policy': false,\n"
         "      'respect-rules': false,\n"
         "      'nameserver-policy': {},\n"
@@ -551,6 +557,7 @@ def hot_harden_clash_verge(
     listener_port: Optional[int] = 7898,
     mixed_port: Optional[int] = None,
     randomize_ports: bool = False,
+    randomize_listener_port: bool = False,
     resolve_domain_hops: bool = False,
     hosts_from_plan: Optional[Path] = None,
     auto_cn_direct: bool = True,
@@ -655,6 +662,9 @@ def hot_harden_clash_verge(
         if eff_mixed_port is None:
             eff_mixed_port = pick_non_default_high_port()
         eff_listener_port = pick_non_default_high_port(exclude=[eff_mixed_port])
+    elif randomize_listener_port:
+        excl_ports = [eff_mixed_port] if eff_mixed_port is not None else []
+        eff_listener_port = pick_non_default_high_port(exclude=excl_ports)
 
     summary: Dict[str, Any] = {
         "mode": "apply" if apply else "dry-run",
@@ -664,6 +674,7 @@ def hot_harden_clash_verge(
         "listener_port": eff_listener_port,
         "mixed_port": eff_mixed_port,
         "randomized_ports": bool(randomize_ports),
+        "randomized_listener_port": bool(randomize_ports or randomize_listener_port),
         "enable_auto_route": enable_auto_route,
         "auto_cn_direct": auto_cn_direct,
         "auto_cn_direct_rules": planned_cn_rules,
@@ -803,7 +814,10 @@ def hot_harden_clash_verge(
         if discovered.get("dns_config_yaml"):
             dp = Path(discovered["dns_config_yaml"])
             dcfg = load_yaml_file(dp, allow_empty=True)
-            hardened_dns = harden_clash_dns_config_yaml(dcfg)
+            hardened_dns = harden_clash_dns_config_yaml(
+                dcfg,
+                preserve_domestic_direct_dns=preserve_custom_domestic_direct,
+            )
             tx.snapshot_copy(dp, scope="clash-harden", note="Pre-harden dns_config.yaml")
             atomic_write_text(dp, yaml.safe_dump(hardened_dns, allow_unicode=True, sort_keys=False))
             modified.append(str(dp))
@@ -818,14 +832,11 @@ def hot_harden_clash_verge(
                 client.reload_config(rt_path)
                 reloaded = True
             else:
-                rt_after = load_yaml_file(rt_path)
-                has_ctl = bool(
-                    rt_after.get("external-controller")
-                    or rt_after.get("external-controller-pipe")
-                    or rt_after.get("external-controller-unix")
-                )
-                if has_ctl:
+                try:
                     live_ctl = ClashClient.from_runtime_yaml(rt_path)
+                except ValueError:
+                    live_ctl = None
+                if live_ctl is not None:
                     try:
                         live_ctl.reload_config(rt_path)
                         reloaded = True

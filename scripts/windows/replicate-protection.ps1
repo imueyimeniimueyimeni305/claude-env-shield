@@ -1,7 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.5.0).
+  Unified zero-manual-step Windows protection bootstrapper for claude-env-shield (v1.5.2).
 
 .DESCRIPTION
   Deploys ONE unified, zero-friction, fail-closed standard for any Windows PC
@@ -92,6 +92,10 @@ param(
     [switch]$KeepLocationServices,
 
     [switch]$SkipBrowserLangAlign,
+
+    [switch]$SkipClashHarden,
+
+    [switch]$CleanBrowserResidues,
 
     [switch]$AutoIncludeDetectedDomesticApps
 )
@@ -272,6 +276,10 @@ if ($confAudit) {
     if ($runDomBr.Count -gt 0) {
         Write-Host ('[CES] REMINDER (Browser Isolation): Domestic/embedded browser(s) running (' + ($runDomBr -join ', ') + '). NEVER open claude.ai inside them; use `ces browser launch --slot <name>`.') -ForegroundColor Yellow
     }
+    $runSec = if ($confAudit.running_security_suites) { @($confAudit.running_security_suites) } else { @() }
+    if ($runSec.Count -gt 0) {
+        Write-Host ('[CES] REMINDER (Security Suite): Security software detected (' + ($runSec -join ', ') + '). If it prompts during Windows Firewall updates, click Allow/Permit so CES rules apply cleanly.') -ForegroundColor Yellow
+    }
 }
 
 $remoteInfo = Find-RunningRemoteControl
@@ -371,34 +379,38 @@ if (-not $SkipFirewall) {
 }
 
 # Step 3: Optionally resolve domain first-hops & auto-harden active Clash/Mihomo JS/YAML (tun.stack=mixed, CN DIRECT)
-if ($ResolveDomainHops) {
-    $planArgs = @(
-        '-m', 'claude_env_shield', 'guard-plan',
-        '--clash-yaml', $runtimeYaml,
-        '--residential-group', $ResidentialGroup,
-        '--out-dir', $RunDir,
-        '--resolve-domain-hops'
-    )
-    if ($isSingleHop) { $planArgs += '--single-hop' } else { $planArgs += @('--upstream-group', $UpstreamGroup) }
-    Invoke-Checked $PythonExe $planArgs 'Resolving domain-based first-hop hosts'
-}
-
-$hardenArgs = @(
-    '-m', 'claude_env_shield', 'clash-harden',
-    '--clash-dir', $ClashDir,
-    '--residential-group', $ResidentialGroup,
-    '--listener-port', [string]$effectiveListenerPort,
-    '--apply'
-)
-if ($isSingleHop) {
-    $hardenArgs += '--single-hop'
+if ($SkipClashHarden) {
+    Write-Host '[CES] Skipping Clash/Mihomo hardening (-SkipClashHarden specified).' -ForegroundColor Yellow
 } else {
-    $hardenArgs += @('--upstream-group', $UpstreamGroup)
+    if ($ResolveDomainHops) {
+        $planArgs = @(
+            '-m', 'claude_env_shield', 'guard-plan',
+            '--clash-yaml', $runtimeYaml,
+            '--residential-group', $ResidentialGroup,
+            '--out-dir', $RunDir,
+            '--resolve-domain-hops'
+        )
+        if ($isSingleHop) { $planArgs += '--single-hop' } else { $planArgs += @('--upstream-group', $UpstreamGroup) }
+        Invoke-Checked $PythonExe $planArgs 'Resolving domain-based first-hop hosts'
+    }
+
+    $hardenArgs = @(
+        '-m', 'claude_env_shield', 'clash-harden',
+        '--clash-dir', $ClashDir,
+        '--residential-group', $ResidentialGroup,
+        '--listener-port', [string]$effectiveListenerPort,
+        '--apply'
+    )
+    if ($isSingleHop) {
+        $hardenArgs += '--single-hop'
+    } else {
+        $hardenArgs += @('--upstream-group', $UpstreamGroup)
+    }
+    foreach ($mip in $allManagementIPs) { $hardenArgs += @('--management-ip', $mip) }
+    if ($hasPolicy) { $hardenArgs += @('--app-direct-policy', $policyPath) }
+    if ($ResolveDomainHops) { $hardenArgs += @('--hosts-from-plan', $RunDir) }
+    Invoke-Checked $PythonExe $hardenArgs 'Auto-hardening Clash/Mihomo (tun.stack=mixed, pinned Claude exit, CN DIRECT) & hot-reloading'
 }
-foreach ($mip in $allManagementIPs) { $hardenArgs += @('--management-ip', $mip) }
-if ($hasPolicy) { $hardenArgs += @('--app-direct-policy', $policyPath) }
-if ($ResolveDomainHops) { $hardenArgs += @('--hosts-from-plan', $RunDir) }
-Invoke-Checked $PythonExe $hardenArgs 'Auto-hardening Clash/Mihomo (tun.stack=mixed, pinned Claude exit, CN DIRECT) & hot-reloading'
 
 # Step 4: Timezone & regional alignment + disable Windows Location Services + Claude privacy & directory isolation
 if (-not $SkipTimezoneAlign) {
@@ -422,10 +434,16 @@ if ($TargetGeoId -gt 0) {
 }
 $locInfo = $initData.location_services
 if (-not $KeepLocationServices) {
-    if ($locInfo -and $locInfo.available -and $locInfo.location_enabled) {
-        Invoke-Checked $PythonExe @('-m', 'claude_env_shield', 'privacy', 'disable-location', '--apply') 'Disabling Windows physical Location Services (prevents Wi-Fi BSSID coordinate leaks)'
-    } elseif ($locInfo -and $locInfo.available -and (-not $locInfo.location_enabled)) {
-        Write-Host '[CES] Verified Windows physical Location Services is already OFF.' -ForegroundColor Green
+    $needsLocDisable = $false
+    if ($locInfo -and $locInfo.available) {
+        if ($locInfo.location_enabled -or ($locInfo.machine_consent -ne 'Deny') -or ($locInfo.user_consent -ne 'Deny') -or ($locInfo.lfsvc_start_type -ne 4)) {
+            $needsLocDisable = $true
+        }
+    }
+    if ($needsLocDisable) {
+        Invoke-Checked $PythonExe @('-m', 'claude_env_shield', 'privacy', 'disable-location', '--apply') 'Disabling Windows physical Location Services (HKCU + HKLM + lfsvc)'
+    } elseif ($locInfo -and $locInfo.available) {
+        Write-Host '[CES] Verified Windows physical Location Services (HKCU + HKLM + lfsvc) is already OFF.' -ForegroundColor Green
     }
 }
 $privArgs = @('-m', 'claude_env_shield', 'privacy', 'apply')
@@ -433,6 +451,12 @@ if ($ProxyUrl -and $ProxyUrl -ne 'direct') {
     $privArgs += @('--proxy-url', $ProxyUrl)
 }
 Invoke-Checked $PythonExe $privArgs 'Applying Claude Code privacy, directory isolation (permissions.deny) & dedicated proxy settings'
+
+if ($CleanBrowserResidues) {
+    Write-Host '[CES] Cleaning Claude & anti-fraud browser site storage & SQLite traces (backed up with SHA-256) ...' -ForegroundColor Cyan
+    & $PythonExe -m claude_env_shield clean --scopes browser --apply
+    & $PythonExe -m claude_env_shield browser clean-traces --include-antifraud --apply
+}
 
 if (-not $SkipBrowserLangAlign -and $TargetBrowserLang) {
     Write-Host ('[CES] Aligning ALL installed browsers (Chrome/Edge/Firefox/Brave/Vivaldi/Opera/Arc/slots) to ' + $TargetBrowserLang + ' ...') -ForegroundColor Cyan

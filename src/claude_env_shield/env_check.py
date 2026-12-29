@@ -398,11 +398,15 @@ def inspect_windows_firewall_guard(
                 "$v6 = Get-NetFirewallRule -PolicyStore ActiveStore -Name '"
                 + ipv6_rule_name
                 + "' -ErrorAction SilentlyContinue; "
-                "$anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
-                "  Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0; "
+                "$v6DirectOk = [bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block'); "
+                "$anyV6Block = $v6DirectOk; "
+                "if (-not $anyV6Block) { "
+                "  $anyV6Block = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+                "    Where-Object { (@(Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).RemoteAddress) -contains '2000::/3' }).Count -gt 0 "
+                "}; "
                 "$profs = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue); "
                 "$allProfsEnabled = ($profs.Count -gt 0 -and @($profs | Where-Object { $_.Enabled -ne 'True' }).Count -eq 0); "
-                "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
+                "$cgBlocks = @(Get-NetFirewallRule -PolicyStore ActiveStore -Group 'CES IPv4 Guard' -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | "
                 "  Where-Object { $_.Name -like 'CES-ClaudeGuard-Block-*' -and $_.Name -notlike 'CES-ClaudeGuard-Block-LANDNS-*' }); "
                 "$guardedProgs = @(); "
                 "foreach ($r in $cgBlocks) { "
@@ -412,15 +416,15 @@ def inspect_windows_firewall_guard(
                 "$tunIn = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'CES-Allow-Mihomo-TUN-Mixed-Inbound' -ErrorAction SilentlyContinue; "
                 "$tunInOk = [bool]($tunIn -and $tunIn.Enabled -eq 'True' -and $tunIn.Action -eq 'Allow' -and $tunIn.Direction -eq 'Inbound' -and ([string]$tunIn.Profile -match 'Any|Public')); "
                 "$broadCoreIn = @(); "
-                "$coreAfs = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { $_.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\\\]*\\.exe$' }); "
-                "foreach ($caf in $coreAfs) { "
-                "  $cr = Get-NetFirewallRule -PolicyStore ActiveStore -AssociatedNetFirewallApplicationFilter $caf -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Select-Object -First 1; "
-                "  if (-not $cr) { continue } "
-                "  $pf = Get-NetFirewallPortFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
+                "$inAllowRules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Inbound -Action Allow -ErrorAction SilentlyContinue); "
+                "foreach ($cr in $inAllowRules) { "
+                "  $caf = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
+                "  if (-not $caf -or -not ($caf.Program -match '(?i)(verge-mihomo|mihomo|flclashcore)[^\\\\]*\\.exe$')) { continue } "
+                "  $pf = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
                 "  $coversTcp = (-not $pf -or [string]$pf.Protocol -match '^(TCP|Any|6)$'); "
                 "  if (-not $tunInOk -and $coversTcp -and ([string]$cr.Profile -match 'Any|Public')) { $tunInOk = $true } "
                 "  if ($cr.Name -ne 'CES-Allow-Mihomo-TUN-Mixed-Inbound') { "
-                "    $adf = Get-NetFirewallAddressFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
+                "    $adf = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $cr -ErrorAction SilentlyContinue; "
                 "    $la = if ($adf) { (@($adf.LocalAddress) -join ',') } else { 'Any' }; "
                 "    $ra = if ($adf) { (@($adf.RemoteAddress) -join ',') } else { 'Any' }; "
                 "    if ($la -eq 'Any' -and $ra -eq 'Any') { $broadCoreIn += ([string]$cr.DisplayName + ' (' + [string]$cr.Profile + ')') } "
@@ -434,7 +438,7 @@ def inspect_windows_firewall_guard(
                 "if (-not $claudeGuardActive -and -not ($legacyDefBlock -and $legacyNoBypass) -and $allProfsEnabled) { "
                 "  $otherOut = @(Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -Direction Outbound -Action Block -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'CES-*' }); "
                 "  foreach ($orule in $otherOut) { "
-                "    $iff = Get-NetFirewallInterfaceFilter -PolicyStore ActiveStore -AssociatedNetFirewallRule $orule -ErrorAction SilentlyContinue; "
+                "    $iff = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $orule -ErrorAction SilentlyContinue; "
                 "    $ifAliases = @($iff.InterfaceAlias | Where-Object { $_ -and $_ -ne 'Any' -and $_ -notmatch '^(Meta|Mihomo|FlClash|Clash)' }); "
                 "    if ($ifAliases.Count -gt 0) { $customPhysCount++ } "
                 "  } "
@@ -443,7 +447,7 @@ def inspect_windows_firewall_guard(
                 "$res = [ordered]@{"
                 "  guard_mode = $(if ($claudeGuardActive) { 'claude-scoped' } elseif ($legacyDefBlock -and $legacyNoBypass) { 'legacy-host-block' } elseif ($customPhysActive) { 'custom-physical-block' } else { 'none' });"
                 "  all_profiles_enabled = $allProfsEnabled;"
-                "  ipv6_block_active = ([bool]($v6 -and $v6.Enabled -eq 'True' -and $v6.Action -eq 'Block') -or $anyV6Block);"
+                "  ipv6_block_active = $anyV6Block;"
                 "  claude_guard_block_count = $cgBlocks.Count;"
                 "  claude_guard_active = $claudeGuardActive;"
                 "  custom_physical_guard_active = $customPhysActive;"
@@ -454,7 +458,8 @@ def inspect_windows_firewall_guard(
                 "  ipv4_default_outbound_block = $legacyDefBlock;"
                 "  ces_ipv4_physical_nobypass_active = $legacyNoBypass;"
                 "  ipv4_claude_isolation_active = ($claudeGuardActive -or ($legacyDefBlock -and $legacyNoBypass) -or $customPhysActive);"
-                "}; $res | ConvertTo-Json -Compress"
+                "}; $res | ConvertTo-Json -Compress",
+                timeout=20,
             )
             if raw:
                 out.update(json.loads(raw))
@@ -463,7 +468,14 @@ def inspect_windows_firewall_guard(
                 out["kernel_verified"] = True
                 out["detected_via"] = "active_store_admin"
         except Exception as exc:
-            out["error_type"] = type(exc).__name__
+            reg_fb = _inspect_windows_firewall_registry_non_admin(ipv6_rule_name=ipv6_rule_name)
+            if reg_fb.get("available"):
+                out.update(reg_fb)
+                out["requires_admin"] = False
+                out["detected_via"] = "persistent_registry_admin_fallback"
+                out["admin_active_store_error"] = type(exc).__name__
+            else:
+                out["error_type"] = type(exc).__name__
 
     if status_file.is_file():
         try:
@@ -650,7 +662,8 @@ def inspect_windows_scheduled_task_security() -> Dict[str, Any]:
         return {"available": False, "tasks": [], "lpe_risk_count": 0, "lpe_findings": []}
     ps_cmd = (
         "$trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); "
-        "$writeMask = [int]([Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Modify -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership); "
+        # Pure mutation/ACL bits ONLY — NEVER include composite Modify/FullControl (Modify includes ReadAndExecute bits and falsely flags Users:(RX)!)
+        "$writeMask = [int]([Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData -bor [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor [Security.AccessControl.FileSystemRights]::WriteAttributes -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership); "
         "$stopRoots = @($env:ProgramData, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:SystemRoot) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\\').ToLowerInvariant() }; "
         "$rows = @(); "
         "foreach ($tn in @('CES-Sync-Firewall-Interfaces','CES-AppDirect-AutoRefresh')) { "

@@ -1,4 +1,4 @@
-# claude-env-shield（中文说明 · v1.5.1）
+# claude-env-shield（中文说明 · v1.5.2）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -17,7 +17,7 @@
 
 ---
 
-## `v1.5.1` 全景能力矩阵
+## `v1.5.2` 全景能力矩阵
 
 | 模块 | 核心能力说明 | 对应命令 / 脚本 |
 |---|---|---|
@@ -27,7 +27,7 @@
 | **4. 物理定位关闭 + Claude 目录隔离 + 备份清理** | 默认纯只读审计；**自动检查并支持一键关闭系统物理定位服务**（Windows 注册表 + `lfsvc` 服务、macOS `locationd`、Linux `geoclue`），防止 Wi-Fi BSSID 定位泄露；隔离浏览器槽位默认写入 `geolocation=2`（全局拒绝网页定位）并清理 Claude 历史定位授权；**自动在 `~/.claude/settings.json` 写入 `permissions.deny` 隔离规则**，禁止 Claude Code 读取微信/QQ/钉钉/飞书/网盘数据、宿主浏览器配置、`.ssh`/`.aws` 与 `.ces-backups`；`~/.claude.json` 字段级擦除、**SHA-256 备份 + 回收站**一键还原 | `ces privacy audit`、`ces privacy apply`、`ces privacy isolate-dirs --apply`、`ces privacy disable-location --apply`、`ces clean --apply`、`ces restore` |
 | **5. 多号槽位 + 原生隔离 Chrome/Edge/Firefox + 会话瘦身** | 命名身份槽位归档与热切换；直接拉起**系统原生已签名 Chrome、Edge 或 Firefox（`--browser firefox`，当 Chromium 因无 Cookie 指纹连败触发 Sift/hCaptcha 403 时一键切换干净 Gecko/NSS 引擎！）** 的独立资料夹（自动禁定位、禁内置 DoH/QUIC 并绑定代理）；定向清理仅限 `claude.ai`/`anthropic.com` 站点存储；按项目瘦身会话 | `ces identity save/list/switch/delete`、`ces browser launch --slot slot-a`、`ces browser launch --slot slot-ff --browser firefox`、`ces browser clean-sites --apply` |
 | **6. 0–100 健康评分 + 7890 端口/防注入/中转遥测审计 + 免 NTP 校时 + 脏 IP 探针** | 输出确定性 **0–100 健康分（A–F）**；**新增高危默认代理端口暴露体检（`7890`/`7891`/`1080`/`10808`/`10809` 扣 `-8`，防 `umber-finch` 等本地端口扫描直接打标 `clash`/代理）**；**新增无签名注入/伪造插件体检（`NODE_OPTIONS --require`/`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`/`LiteLoaderCC` 扣 `-10` 并硬阻断 `preflight`）**；**新增第三方 `ANTHROPIC_BASE_URL` 中转未开 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` 加权告警（`-10` 并硬阻断 `preflight`，防后台直发百条遥测到官方）**；**免 UDP/123 HTTP/HTTPS 校时（偏移 `>5s` 扣 `-15` 并硬阻断 `preflight`）+ 一键 `ces align --sync-clock --apply` + Windows 开机/登录自动校时**；**`api.ipapi.is` 出口脏池/共享滥用探针**；Clash 四维漂移审计（`udp:false` STUN 穿透审计、`NETWORK,UDP,REJECT` 识别、Windows 活体 `Find-NetRoute` + `Get-NetNeighbor`）；Windows IPv4 逐程序与自定义物理网卡防火墙语义识别 + SYSTEM 任务三层 ACL 提权审计；全浏览器英文对齐 + **401/403/429/529** 报错分诊 | `ces clash-harden --randomize-ports --apply`、`ces align --sync-clock --apply`、`ces doctor --target-slot slot-a --run-probes`、`ces browser align-lang --lang en-US --apply`、`ces probe`、`ces triage --code 403 --run-probes` |
-| **7. Clash 零重启热加固（随机高位端口 + 双层 STUN 防穿透 + 100% 保留国内直连）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed` 与非 `allow-lan` 场景 `dns.listen: 127.0.0.1:1053`；**支持 `--randomize-ports` / `--mixed-port` 一键将 `mixed-port` 与专用监听迁至未占用高位端口（`18000–48999`，清除旧 `7890`/`7891` `port`/`socks-port`）并自动同步 `~/.claude/settings.json` 与 `~/.ces-state/config.json`**；**默认 100% 保留用户原有安全的国内软件与国内网站直连规则**；**Layer 4 升级为 `<住宅组> + 紧贴其下的 REJECT` 双层防穿透护栏**（彻底修复 Mihomo 在 `udp:false` 节点上跳过 STUN 规则穿透命中 `qq.com`/`GEOIP,CN,DIRECT` 的真漏洞！）；大陆可达加密引导 DoH 防 DNS 死锁；热重载后自动连通性自检与秒回滚 | `ces clash-harden --apply`、`ces clash-harden --randomize-ports --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
+| **7. Clash 零重启热加固（防国内断网 DNS + 高位端口 + Payload 回退 + 双层 STUN）** | 自动定位活动 JS 覆写与 YAML，强制 `tun.stack: mixed` 与非 `allow-lan` 场景 `dns.listen: 127.0.0.1:1053`；**`v1.5.2` 新增防断网国内直连 DNS（`direct-nameserver` 加密国内 DoH），即使代理出口突然故障，国内软件与国内网站依然完全在线，同时 AI/境外流量仍 100% 走代理 DoH 零泄露**；**热重载新增 Mihomo HTTP 400 明细透出与自动 `{"payload": ...}` 内存重载回退（解决 Windows Service Mode 路径受限 400 报错）及同目录 `config.yaml` 控制器自动识别**；**支持 `--randomize-ports`（全随机）与 `--randomize-listener-port`（保留原 `mixed-port` 不断流、仅随机高位住宅监听端口）** 并自动同步 `~/.claude/settings.json` 与 `~/.ces-state/config.json`；默认 100% 保留并大小写去重安全国内软件与网站直连规则；Layer 4 `<住宅组> + REJECT` 双层 STUN 防穿透；热重载后自动连通性自检与秒回滚 | `ces clash-harden --apply`、`ces clash-harden --randomize-listener-port --apply`、`ces clash-harden --randomize-ports --apply`、`ces app-direct audit`、`scripts/windows/replicate-protection.ps1` |
 | **8. 统一断网锁 + 离线 HTML 手册 + CC Cage 双引擎（`v1.4.3`）** | **Windows 防火墙全面加固**：托管 `SYSTEM` 任务至三层跨语言 SID 锁权目录 `%ProgramData%\ClaudeEnvShield\scripts\`（彻底清除父目录 `Authenticated Users:(M)` 提权隐患）；自动创建仅限本机回环的 `CES-Allow-Mihomo-TUN-Mixed-Inbound` 入站放行（严格核查 `Public` Profile 并告警旧有宽泛 `Any/Any` 入站规则）；冷重启自动等待 `Meta` 就绪（`-WaitForTunSeconds 60`）并用 `Find-NetRoute` 后置实证验收 `198.18.0.0/15`（保持默认 NUD、零静默假绿）；非 `allow-lan` 场景自动将 `dns.listen` 锁死为 `127.0.0.1:1053` 防 1053 端口局域网暴露；扩展覆盖 `claude.exe` / `T3 Code` / `Codex` 并保留自定义 `NO_PROXY`；自动豁免 CC Cage 进程；**离线 HTML 使用手册 + CC Cage 双引擎 + 侧栏插件** | `ces manual --run-probes --open`、`ces cage detect`、`ces cage sync-proxy --apply`、`ces cage install-plugin --apply`、`ces doctor --mode cage`、`ces ui --open` |
 
 ---

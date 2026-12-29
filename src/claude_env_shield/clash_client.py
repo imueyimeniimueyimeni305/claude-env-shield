@@ -526,6 +526,24 @@ class ClashClient:
             return self._request_http(method, path, payload)
         raise RuntimeError("No usable Clash controller transport available on this platform.")
 
+    @staticmethod
+    def _format_http_error(status: int, raw: bytes, context: str) -> str:
+        detail = ""
+        if raw:
+            txt = raw.decode("utf-8", errors="replace").strip()
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, dict) and parsed.get("message"):
+                    txt = str(parsed["message"])
+            except Exception:
+                pass
+            # Mask IPv4 addresses before surfacing controller error text
+            txt = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[REDACTED_IP]", txt)
+            txt = " ".join(txt.split())[:240]
+            if txt:
+                detail = f": {txt}"
+        return f"{context} returned HTTP {status}{detail}"
+
     def _request_unix(
         self, method: str, path: str, payload: Optional[Dict[str, Any]]
     ) -> Dict[str, Any]:
@@ -552,7 +570,7 @@ class ClashClient:
         finally:
             sock.close()
         if code >= 400:
-            raise RuntimeError(f"Clash Unix socket controller returned HTTP {code} for {method} {path}")
+            raise RuntimeError(self._format_http_error(code, body_bytes, f"Clash Unix socket controller ({method} {path})"))
         if not body_bytes.strip():
             return {}
         return json.loads(body_bytes.decode("utf-8", errors="replace"))
@@ -584,7 +602,7 @@ class ClashClient:
             resp.begin()
             raw = resp.read()
             if not (200 <= resp.status < 300):
-                raise RuntimeError(f"Controller returned HTTP {resp.status}")
+                raise RuntimeError(self._format_http_error(resp.status, raw, "Controller"))
         return json.loads(raw) if raw else {}
 
     def _request_http(
@@ -610,7 +628,7 @@ class ClashClient:
             resp = conn.getresponse()
             raw = resp.read()
             if not (200 <= resp.status < 300):
-                raise RuntimeError(f"Controller returned HTTP {resp.status}")
+                raise RuntimeError(self._format_http_error(resp.status, raw, "Controller"))
             return json.loads(raw) if raw else {}
         finally:
             conn.close()
@@ -625,7 +643,19 @@ class ClashClient:
         return self.request("GET", "/connections")
 
     def reload_config(self, config_path: Path) -> Dict[str, Any]:
-        return self.request("PUT", "/configs?force=true", {"path": str(config_path)})
+        """Hot-reload Mihomo via PUT /configs?force=true.
+
+        Tries `{"path": ...}` first; if Mihomo rejects the path (e.g. HTTP 400 under
+        Windows Service Mode path/permission constraints), automatically falls back to
+        sending the YAML text inline via `{"payload": ...}`.
+        """
+        try:
+            return self.request("PUT", "/configs?force=true", {"path": str(config_path)})
+        except RuntimeError as first_exc:
+            if "HTTP 4" not in str(first_exc) or not config_path.is_file():
+                raise
+            raw_yaml = config_path.read_text(encoding="utf-8-sig")
+            return self.request("PUT", "/configs?force=true", {"payload": raw_yaml})
 
     def read_log_burst(
         self,

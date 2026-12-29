@@ -170,8 +170,9 @@ def test_v133_auto_injects_all_three_cn_rules_when_both_geo_dbs_exist(tmp_path: 
 
     assert idx_claude < idx_quic < idx_lan < idx_geosite < idx_dom_cn < idx_geoip < idx_match
 
-    # DNS stays 100% overseas encrypted DoH (0 DNS leak)
-    assert rt["dns"]["direct-nameserver"] == []
+    # Overseas DNS stays 100% encrypted proxy DoH while DIRECT domestic rules use blackout-proof encrypted direct-nameserver
+    assert rt["dns"]["direct-nameserver"] == ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"]
+    assert rt["dns"]["direct-nameserver-follow-policy"] is False
     assert rt["dns"]["respect-rules"] is False
     assert rt["dns"]["ipv6"] is False
 

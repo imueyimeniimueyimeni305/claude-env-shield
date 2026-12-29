@@ -1,4 +1,4 @@
-"""Command-line interface for claude-env-shield v1.5.1."""
+"""Command-line interface for claude-env-shield v1.5.2."""
 
 from __future__ import annotations
 
@@ -492,6 +492,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--randomize-ports",
         action="store_true",
         help="Automatically assign unused non-default high ports (18000-48999) for mixed-port and residential listener, avoiding well-known proxy ports (7890/1080/10808/7897/7898) and updating Claude proxy settings.",
+    )
+    p_ch.add_argument(
+        "--randomize-listener-port",
+        action="store_true",
+        help="Randomize ONLY the dedicated residential listener port (18000-48999) while preserving your existing mixed-port/system proxy, and sync Claude/CES proxy settings.",
     )
     p_ch.add_argument("--resolve-domain-hops", action="store_true", help="Resolve domain-based first-hop proxies into pinned hosts: mappings.")
     p_ch.add_argument("--hosts-from-plan", default=None, help="Reuse pre-resolved first-hops.private.json (or guard-plan dir) to avoid split DNS drift.")
@@ -1172,6 +1177,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             listener_port=ctx["listener_port"] if ctx["listener_port"] is not None else 7898,
             mixed_port=args.mixed_port,
             randomize_ports=args.randomize_ports,
+            randomize_listener_port=args.randomize_listener_port,
             resolve_domain_hops=args.resolve_domain_hops,
             hosts_from_plan=Path(args.hosts_from_plan) if args.hosts_from_plan else None,
             auto_cn_direct=not args.no_cn_direct,
@@ -1180,7 +1186,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             apply=args.apply,
             hot_reload=not args.no_reload,
         )
-        if args.apply and (args.randomize_ports or args.mixed_port) and harden_res.get("listener_port"):
+        if args.apply and (args.randomize_ports or args.randomize_listener_port or args.mixed_port) and harden_res.get("listener_port"):
             new_lp = int(harden_res["listener_port"])
             new_proxy = f"http://127.0.0.1:{new_lp}"
             try:
